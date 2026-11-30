@@ -19,7 +19,8 @@ from .sequence import run_sequence
 EVENT_COUNT = 6
 
 
-def sequence_fitness(code: str, cases: list[tuple[str, int]]) -> dict:
+def sequence_fitness(code: str, cases: list[tuple[str, int]], *,
+                     ladle_events: bool = False, allow_moves: bool = False) -> dict:
     started = time.perf_counter()
     try:
         load_rule(code, "ladle")
@@ -30,7 +31,8 @@ def sequence_fitness(code: str, cases: list[tuple[str, int]]) -> dict:
     per_case = []
     for day, seed in cases:
         try:
-            result = run_sequence(day, code, event_count=EVENT_COUNT, seed=seed)
+            result = run_sequence(day, code, event_count=EVENT_COUNT, seed=seed,
+                                  ladle_events=ladle_events, allow_moves=allow_moves)
         except (ValueError, TypeError, FloatingPointError) as exc:
             return {"ok": False, "error": type(exc).__name__, "fitness": None}
         total_changed += result.total_changed
@@ -43,7 +45,8 @@ def sequence_fitness(code: str, cases: list[tuple[str, int]]) -> dict:
 
 
 def evolve_sequence(cases: list[tuple[str, int]], *, budget: int, population: int = 5,
-                    seed: int = 0) -> dict:
+                    seed: int = 0, ladle_events: bool = False,
+                    allow_moves: bool = False, elite: int = 1) -> dict:
     rng = random.Random(seed)
     cache: dict[str, dict] = {}
     history: list[dict] = []
@@ -51,7 +54,8 @@ def evolve_sequence(cases: list[tuple[str, int]], *, budget: int, population: in
 
     def assess(code: str) -> dict:
         if code not in cache:
-            cache[code] = sequence_fitness(code, cases)
+            cache[code] = sequence_fitness(code, cases, ladle_events=ladle_events,
+                                           allow_moves=allow_moves)
         return cache[code]
 
     for index in range(budget):
@@ -85,6 +89,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--test", nargs="+", default=["2026-03-09:0", "2026-03-09:1", "2026-03-10:0"])
     parser.add_argument("--budget", type=int, default=40)
     parser.add_argument("--seeds", type=int, default=1)
+    parser.add_argument("--ladle-events", action="store_true",
+                        help="扰动混合钢包侧事件（不可用/损坏/降级），而非只推迟")
+    parser.add_argument("--allow-moves", action="store_true",
+                        help="执行器启用腾挪")
+    parser.add_argument("--conditions", action="store_true",
+                        help="四条规则在四种条件下对照后停，不做进化")
     parser.add_argument("--out", default="outputs/ladle_repair_sequence")
     args = parser.parse_args(argv)
 
@@ -96,7 +106,9 @@ def main(argv: list[str] | None = None) -> int:
 
     baselines = {}
     for name, code in BASELINES.items():
-        baselines[name] = {"train": sequence_fitness(code, train), "test": sequence_fitness(code, test)}
+        kwargs = {"ladle_events": args.ladle_events, "allow_moves": args.allow_moves}
+        baselines[name] = {"train": sequence_fitness(code, train, **kwargs),
+                           "test": sequence_fitness(code, test, **kwargs)}
         print(f"{name:12s} train={baselines[name]['train'].get('total_changed')} "
               f"broken={baselines[name]['train'].get('broken')} | "
               f"test={baselines[name]['test'].get('total_changed')} "
@@ -104,9 +116,11 @@ def main(argv: list[str] | None = None) -> int:
 
     runs = []
     for seed in range(args.seeds):
-        run = evolve_sequence(train, budget=args.budget, seed=seed)
+        run = evolve_sequence(train, budget=args.budget, seed=seed,
+                              ladle_events=args.ladle_events, allow_moves=args.allow_moves)
         final = run["final"]
-        test_result = sequence_fitness(final["code"], test) if final else {"ok": False}
+        test_result = (sequence_fitness(final["code"], test, ladle_events=args.ladle_events,
+                                        allow_moves=args.allow_moves) if final else {"ok": False})
         runs.append({"seed": seed, "final": final, "test": test_result,
                      "history": run["history"], "evaluations": run["evaluations"]})
         print(f"seed {seed} train={final['fitness'] if final else None} "
@@ -115,7 +129,8 @@ def main(argv: list[str] | None = None) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps({
-        "event_count": EVENT_COUNT, "baselines": baselines, "runs": runs,
+        "event_count": EVENT_COUNT, "ladle_events": args.ladle_events,
+        "allow_moves": args.allow_moves, "baselines": baselines, "runs": runs,
         "feature_columns": __import__("ladle_preallocation.ladle_repair.features", fromlist=["COLUMNS"]).COLUMNS,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     print("written", out / "results.json")
