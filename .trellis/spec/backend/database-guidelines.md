@@ -40,6 +40,9 @@ Tables are `scenario`, `event`, `scenario_asset`, `response_result`,
 - Writer builds an exact temporary database, runs integrity/invariant checks,
   commits, then atomically replaces the requested output.
 - Repository connections use SQLite URI `mode=ro`.
+- All owned connection contexts use `ClosingConnection`: transaction exit must
+  commit/rollback and then close. Standard `sqlite3.Connection.__exit__` does not
+  close a handle, which leaves database files locked on Windows.
 - API keys, Authorization values, prompts containing credentials, and secret
   environment values are forbidden in every table.
 - Saved offline timings use the deterministic demo clock, not host wall time.
@@ -73,6 +76,8 @@ Tables are `scenario`, `event`, `scenario_asset`, `response_result`,
 - Assert every catalog disturbance has one verified LLM stress row.
 - Round-trip a route-change detail and assert alternate routes survive storage.
 - Serialize a scenario detail and assert credential field names are absent.
+- Verify commit and rollback close the connection immediately; deleting the
+  temporary database must not require garbage collection (`test_sqlite_connection.py`).
 - Exercise summary, filtered list, detail, and not-found API paths.
 
 ### 7. Wrong vs Correct

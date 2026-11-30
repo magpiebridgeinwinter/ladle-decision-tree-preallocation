@@ -1,0 +1,124 @@
+# 项目进度
+
+**最后更新：2026-11-24**
+
+## 一、当前状态
+
+| 模块 | 状态 | 说明 |
+|------|------|------|
+| 钢包配包核心决策树 | ✅ 生产就绪 | `ladle_preallocation/decision_tree/`，416 炉次真实数据测试通过 |
+| 钢包配包扰动响应 | 🚧 研究阶段 | `ladle_preallocation/ladle_repair/`，推迟扰动已跑通，其他扰动待补充 |
+| 评分函数进化框架 | ✅ 完成 | `ladle_preallocation/research/`，支持 EoH 与 GP 两条路径 |
+| 测试覆盖 | ✅ 17 项通过 | `tests/test_ladle_repair*.py` |
+
+## 二、最近完成（2026-11-11 至 2026-11-24）
+
+### 2.1 EoH 装箱基准复现（11-11 完成）
+
+- **目的**：在公开装箱数据上校准评价器
+- **结果**：Best Fit 2067.0 箱、FunSearch 2001.4 箱，与官方逐值一致；EoH 单次运行测试集 2.73%，20 次交流预算
+- **位置**：`outputs/eoh_repro_20261111/`（本地）
+
+### 2.2 钢包配包扰动响应链路（11-18 至 11-24）
+
+- **实现内容**：
+  - 7 维候选特征：前序余量、后继余量、是否原包、后继服务数、已占用次数、最小余量、是否新启用
+  - 三条人工规则改写为统一评分函数
+  - 推迟扰动的影响识别（S0/S1/S2 三级）与独立重放校验
+  - GP 进化与连续扰动序贯目标
+- **数据**：PLAN 真实生产计划 2026-03-06 至 03-09，每天 84–99 炉、21 个钢包
+- **结果**：
+  - 单次扰动目标：GP 收敛到"原包优先"，4.42 次改包，不如人工 4.25 次
+  - 连续 6 次推迟累计目标：4 个种子均值 62 次对人工 120 次，降 48%
+- **模块**：`ladle_preallocation/ladle_repair/`
+- **测试**：17 项通过，覆盖非有限分数拒绝、形状校验、越权访问、占用推进、独立重放
+
+## 三、下一步工作（详见飞书文档）
+
+**飞书文档**：[钢包配包扰动响应：现状盘点与分阶段工作计划](https://scn7513emwn2.feishu.cn/wiki/XCTtwP45ii3VHUk0yu2cCDInnZd)
+
+| 阶段 | 任务 | 预计时间 |
+|------|------|----------|
+| P1 | 补钢包侧扰动：不可用、损坏、包况降级 | 1 周 |
+| P2 | 补时间侧扰动：转炉延迟、连铸延迟、插单 | 1 周 |
+| P3 | 显式化"保留不下时选谁"特征 | 3–4 天 |
+| P4 | 大模型进化对比（需网关密钥） | 待定 |
+| P5 | 打通生产接口 | 1 周 |
+| P6 | 扩规模与消融实验 | 2 周 |
+
+**关键决策点**：
+1. 钢包损坏的业务口径：永久退出 vs 送修后复用
+2. P5 优先级：先接口演示 vs 先算法扎实
+3. 网关密钥：P4 依赖项
+
+## 四、目录结构
+
+```
+ladle_preallocation/
+├── decision_tree/        # 核心决策树（生产）
+├── ladle_repair/         # 扰动响应（研究）
+│   ├── PROGRESS.md      # 子模块进度
+│   ├── features.py      # 7 维候选特征
+│   ├── evolve.py        # GP 进化
+│   ├── sequence.py      # 连续扰动
+│   └── ...
+├── research/             # 评价器与进化框架
+│   ├── binpacking.py    # 装箱同构基准
+│   ├── resources.py     # 钢包配包接口
+│   └── evolution.py     # 统一进化循环
+└── ...
+
+tests/
+├── test_ladle_repair.py          # 核心测试 11 项
+└── test_ladle_repair_evolution.py # 进化测试 6 项
+
+outputs/                   # 本地实验输出（不提交）
+├── eoh_repro_20261111/   # EoH 装箱复现
+├── ladle_repair_*/       # 配包进化实验
+└── weekly_*/             # 周报（临时）
+```
+
+## 五、复现实验
+
+### 5.1 装箱基准（EoH 复现）
+
+```bash
+# 评价器校准
+python -m ladle_preallocation.research.binpacking \
+  --mode check --output outputs/eoh_repro_check/
+
+# EoH 单次运行（20 次交流）
+python -m ladle_preallocation.research.evolution \
+  --problem binpacking --method eoh --budget 20 \
+  --output outputs/eoh_single/
+```
+
+### 5.2 钢包配包进化
+
+```bash
+# 单次扰动（无改进）
+python -m ladle_preallocation.ladle_repair.evolve \
+  --train-days 2026-03-06 2026-03-07 \
+  --test-days 2026-03-09 --budget 60 --seeds 2
+
+# 连续扰动（48% 改进）
+python -m ladle_preallocation.ladle_repair.evolve_sequence \
+  --train 2026-03-06:0 2026-03-06:1 2026-03-07:0 2026-03-07:1 \
+  --test 2026-03-08:0 2026-03-08:1 2026-03-09:0 2026-03-09:1 \
+  --budget 40 --seeds 4
+```
+
+## 六、已知限制
+
+1. **扰动类型窄**：只处理时间推迟，钢包损坏/不可用/转炉延迟/连铸延迟/插单均未建模
+2. **规则取舍偶然**：进化规则只学到"优先原包"，保留不下时依赖编号顺序
+3. **未接生产接口**：独立脚本，未与 `disturbances` API 打通
+4. **样本量小**：训练 2 天、测试 2 天、每序列 6 次推迟
+
+## 七、论文与汇报材料
+
+| 文档 | 位置 | 状态 |
+|------|------|------|
+| 周报 11-11 EoH 复现 | 桌面 `2026-11-12-EoH复现.docx` | ✅ 定稿 |
+| 周报 11-24 配包进化 | 桌面 `2026-11-24-真实计划上的配包规则进化.docx` | ✅ 定稿 |
+| 飞书工作计划 | [链接](https://scn7513emwn2.feishu.cn/wiki/XCTtwP45ii3VHUk0yu2cCDInnZd) | ✅ 已发布 |

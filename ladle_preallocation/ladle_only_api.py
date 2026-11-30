@@ -629,7 +629,7 @@ def normalize_ladle_only_request(payload: Any, policy: dict[str, Any] | None = N
     scopes = parents + [(plan, plan_path)]
     config = {} if service_config is None else service_config
     try:
-        _object(config, "service_config", {"schedule_start_at", "solver_options"})
+        _object(config, "service_config", {"schedule_start_at", "solver_options", "option_replay_budget"})
     except LadleOnlyInputError as exc:
         from ladle_preallocation.ladle_only.errors import PolicyError
 
@@ -766,13 +766,17 @@ def normalize_ladle_only_request(payload: Any, policy: dict[str, Any] | None = N
     return normalized
 
 
-def _merge_public_response(request: dict[str, Any], verified: dict[str, Any]) -> dict[str, Any]:
+def _merge_public_response(request: dict[str, Any], verified: dict[str, Any], *,
+                           alternatives: dict[str, list[str]] | None = None,
+                           options: dict[str, Any] | None = None) -> dict[str, Any]:
     response = deepcopy(request["_source_message"])
     plan = response
     for part in request["_plan_path"]:
         plan = plan[part]
     for original, allocation in zip(plan["heats"], verified["assignments"]):
         original["ladle_id"] = allocation["ladle_id"]
+        if alternatives is not None:
+            original["alternatives"] = list(alternatives.get(allocation["heat_id"], []))
         if allocation["ladle_id"] is not None:
             original.pop("allocation_reason", None)
         else:
@@ -788,6 +792,8 @@ def _merge_public_response(request: dict[str, Any], verified: dict[str, Any]) ->
             if "search_incomplete" in codes:
                 reason = "搜索尚未完成（search_incomplete），不能据当前方案断定全批无解；" + reason
             original["allocation_reason"] = reason
+    if options is not None:
+        plan["allocation_options"] = deepcopy(options)
     return response
 
 
@@ -805,6 +811,49 @@ def allocate_ladles(payload: Any, *, service_config: dict[str, Any] | None = Non
                     verified["policy_version"], verified["objectives"]["assigned_heats"],
                     verified["objectives"]["distinct_ladles"], verified["optimization_status"])
         return (200 if verified["status"] == "complete" else 422), _merge_public_response(request, verified)
+    except Exception as exc:
+        return _allocation_error_response(exc, request_id)
+
+
+def _option_limit(payload: Any) -> int:
+    """Resolve the optional per-heat option count from the public plan scopes."""
+    from ladle_preallocation.ladle_only.options import DEFAULT_MAX_OPTIONS_PER_HEAT
+
+    plan, plan_path, parents = _find_plan(payload)
+    source, source_path = _inherited_field(parents + [(plan, plan_path)], ("max_options_per_heat",))
+    if "max_options_per_heat" not in source:
+        return DEFAULT_MAX_OPTIONS_PER_HEAT
+    return _integer(source["max_options_per_heat"],
+                    _path_text(source_path + ("max_options_per_heat",)), maximum=10)
+
+
+def allocate_ladle_options(payload: Any, *, service_config: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    """Return the verified proposal plus single-substitution alternatives per heat."""
+    from ladle_preallocation.ladle_only.errors import PolicyError
+    from ladle_preallocation.ladle_only.options import DEFAULT_REPLAY_BUDGET, build_options
+
+    request_id = None
+    if isinstance(payload, dict) and isinstance(payload.get("request_id"), str) and payload["request_id"].strip():
+        request_id = payload["request_id"].strip()
+    try:
+        config = {} if service_config is None else service_config
+        max_per_heat = _option_limit(payload)
+        policy = load_policy()
+        request = normalize_ladle_only_request(payload, policy, service_config=service_config)
+        budget = config.get("option_replay_budget", DEFAULT_REPLAY_BUDGET)
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+            raise PolicyError("内部接口配置无效")
+        result = build_plan(request, policy)
+        verified = _response(request, policy, result)
+        options = build_options(request, policy, result["assignments"], max_per_heat, budget)
+        LOGGER.info("ladle-only options policy=%s heats=%s limit=%s status=%s checked=%s",
+                    verified["policy_version"], len(request["heats"]), max_per_heat,
+                    options["status"], options["checked_substitutions"])
+        response = _merge_public_response(
+            request, verified, alternatives=options["alternatives"],
+            options={"status": options["status"], "max_options_per_heat": max_per_heat},
+        )
+        return (200 if verified["status"] == "complete" else 422), response
     except Exception as exc:
         return _allocation_error_response(exc, request_id)
 

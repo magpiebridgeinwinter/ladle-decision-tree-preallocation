@@ -8,6 +8,7 @@ import sqlite3
 from typing import Any, Iterable
 
 from ladle_preallocation.disturbance.catalog import DISTURBANCE_KINDS
+from ladle_preallocation.sqlite_connection import ClosingConnection
 
 
 SCHEMA_VERSION = 2
@@ -288,7 +289,7 @@ def write_database(records: Iterable[dict[str, Any]], database_path: str | Path)
         temporary.unlink()
     rows = list(records)
     try:
-        with sqlite3.connect(temporary) as connection:
+        with sqlite3.connect(temporary, factory=ClosingConnection) as connection:
             connection.executescript(SCHEMA)
             connection.execute("INSERT INTO build_metadata VALUES (?,?)", ("schema_version", _json(SCHEMA_VERSION)))
             connection.execute("INSERT INTO build_metadata VALUES (?,?)", ("scenario_count", _json(len(rows))))
@@ -316,7 +317,7 @@ class ScenarioRepository:
     def _connect(self) -> sqlite3.Connection:
         if not self.path.is_file():
             raise FileNotFoundError(self.path)
-        connection = sqlite3.connect(f"file:{self.path.resolve()}?mode=ro", uri=True)
+        connection = sqlite3.connect(f"file:{self.path.resolve()}?mode=ro", uri=True, factory=ClosingConnection)
         connection.row_factory = sqlite3.Row
         try:
             row = connection.execute("SELECT value_json FROM build_metadata WHERE metadata_key='schema_version'").fetchone()

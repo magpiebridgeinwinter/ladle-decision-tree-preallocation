@@ -24,6 +24,7 @@ assert MODULE_SPEC is not None and MODULE_SPEC.loader is not None
 SERVER = importlib.util.module_from_spec(MODULE_SPEC)
 MODULE_SPEC.loader.exec_module(SERVER)
 ROUTE = "/api/v1/ladle-preallocation/allocate-ladles"
+OPTIONS_ROUTE = "/api/v1/ladle-preallocation/allocate-ladles-options"
 
 
 def example_request() -> dict:
@@ -226,6 +227,83 @@ def test_new_route_body_limit_preserves_legacy_limits(monkeypatch):
     assert dispatch({}, length=0).status == 400
 
 
+def test_options_route_shares_the_two_mebibyte_limit(monkeypatch):
+    calls = []
+
+    def record(payload):
+        calls.append(payload["request_id"])
+        return 200, {"request_id": payload["request_id"]}
+
+    monkeypatch.setattr(SERVER, "allocate_ladle_options", record)
+    payload = {"request_id": "x" * (70 * 1024)}
+    allowed = dispatch(payload, OPTIONS_ROUTE)
+    assert allowed.status == 200 and calls == [payload["request_id"]]
+    oversized = dispatch({}, OPTIONS_ROUTE, length=2 * 1024 * 1024 + 1)
+    assert oversized.status == 400
+    assert dispatch({}, OPTIONS_ROUTE, length=0).status == 400
+
+
+def test_options_route_rejects_nonstandard_constants(monkeypatch):
+    seen = []
+
+    def record(payload):
+        seen.append(payload)
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(SERVER, "allocate_ladle_options", record)
+    raw = b'{"heats": [], "metadata": {"n": NaN}}'
+    handler = FakePostHandler(OPTIONS_ROUTE, {})
+    handler.rfile = io.BytesIO(raw)
+    handler.headers = {"Content-Length": str(len(raw))}
+    SERVER.DemoHandler.do_POST(handler)
+    assert handler.status == 400
+    assert seen == []
+
+
+def test_options_route_dispatches_without_touching_the_baseline_route(monkeypatch):
+    monkeypatch.setattr(SERVER, "allocate_ladles", lambda payload: (200, {"route": "allocate"}))
+    monkeypatch.setattr(SERVER, "allocate_ladle_options", lambda payload: (200, {"route": "options"}))
+    assert dispatch({}, ROUTE).body == {"route": "allocate"}
+    assert dispatch({}, OPTIONS_ROUTE).body == {"route": "options"}
+
+
+def test_live_http_options_route_returns_the_original_message(monkeypatch, live_server):
+    payload = example_request()
+    status, body = post_http(live_server, payload, OPTIONS_ROUTE)
+    assert status == 200
+    assert [row["heat_id"] for row in body["heats"]] == ["H0001", "H0002"]
+    assert all(isinstance(row["alternatives"], list) for row in body["heats"])
+    assert body["allocation_options"] == {"status": "complete", "max_options_per_heat": 3}
+    assert body["heats"][1]["cast_finish_at"] == "2026-10-30T11:05:00+08:00"
+    assert body["heats"][0]["seq"] == "1"
+    assert "assignments" not in body and "solver" not in body
+
+
+def test_live_http_options_route_invalid_count_is_400(live_server):
+    payload = example_request()
+    payload["max_options_per_heat"] = 99
+    status, body = post_http(live_server, payload, OPTIONS_ROUTE)
+    assert status == 400
+    assert body["field"] == "max_options_per_heat"
+    assert "heats" not in body
+
+
+def test_live_http_options_route_partial_plan_is_422(live_server):
+    payload = example_request()
+    payload["ladles"] = []
+    status, body = post_http(live_server, payload, OPTIONS_ROUTE)
+    assert status == 422
+    assert all(row["ladle_id"] is None for row in body["heats"])
+    assert all(row["alternatives"] == [] for row in body["heats"])
+
+
+def test_live_http_allocation_route_still_omits_alternatives(live_server):
+    status, body = post_http(live_server, example_request())
+    assert status == 200
+    assert all("alternatives" not in row for row in body["heats"])
+    assert "allocation_options" not in body
+
+
 def test_legacy_simulation_dispatch_remains_separate():
     handler = dispatch({"scenario_id": "unsupported"}, "/api/simulate")
     assert handler.status == 400
@@ -298,10 +376,12 @@ def validator(name: str) -> jsonschema.Draft202012Validator:
 
 def test_openapi_preserves_paths_and_resolves_all_local_references():
     document = openapi_document()
-    for path in [ROUTE, "/api/v1/ladle-preallocation/allocate", "/api/v1/ladle-preallocation/disturbances", "/api/simulate", "/api/scenarios", "/api/scenarios/summary"]:
+    for path in [ROUTE, OPTIONS_ROUTE, "/api/v1/ladle-preallocation/allocate", "/api/v1/ladle-preallocation/disturbances", "/api/simulate", "/api/scenarios", "/api/scenarios/summary"]:
         assert path in document["paths"]
     responses = document["paths"][ROUTE]["post"]["responses"]
     assert set(responses) == {"200", "400", "409", "422", "503", "500"}
+    options_responses = document["paths"][OPTIONS_ROUTE]["post"]["responses"]
+    assert set(options_responses) == {"200", "400", "409", "422", "503", "500"}
 
     def visit(value):
         if isinstance(value, list):
@@ -370,6 +450,19 @@ def test_partial_response_and_failure_schema_agree():
     status, error = ladle_only_api.allocate_ladles(payload)
     assert status == 400
     validator("OutputLadleOnlyError").validate(error)
+
+
+def test_options_examples_match_the_published_schema():
+    request_payload = json.loads((ROOT / "docs/examples/ladle-only-options-request.json").read_text(encoding="utf-8"))
+    response_payload = json.loads((ROOT / "docs/examples/ladle-only-options-response.json").read_text(encoding="utf-8"))
+    validator("InputLadleOnlyRequest").validate(request_payload)
+    validator("OutputLadleOptionsResponse").validate(response_payload)
+    status, actual = ladle_only_api.allocate_ladle_options(copy.deepcopy(request_payload))
+    assert status == 200
+    assert actual == response_payload
+    for row in response_payload["heats"]:
+        assert row["ladle_id"] not in row["alternatives"]
+        assert len(row["alternatives"]) <= response_payload["allocation_options"]["max_options_per_heat"]
 
 
 def test_plan_fixture_is_explicitly_assumed_and_has_verified_id_set():

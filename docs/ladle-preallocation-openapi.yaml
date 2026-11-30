@@ -1,13 +1,16 @@
 openapi: 3.0.3
 info:
   title: 钢包配包服务 API
-  version: 2.0.0
+  version: 2.2.0
   description: |
     本文件是当前本地 HTTP 服务的完整 API 契约，覆盖场景目录查询、扰动模拟和正常预配包。
 
     输入模型统一使用 `Input...` 命名，表示调用方提交的字段；输出模型统一使用
-    `Output...` 命名，表示服务返回的字段。正常预配包只执行决策树，突发情况才进入
+    `Output...` 命名，表示服务返回的字段。现有联合预配包只执行决策树，突发情况才进入
     独立的 LLM Workflow，LLM 结果仍必须通过确定性硬约束校验。
+
+    The additive allocate-ladles route uses internal process rules and CP-SAT for
+    ladle-only proposals; it does not enter the transport baseline or LLM workflow.
 
     当前服务不提供鉴权。LLM 密钥只从进程环境变量读取，不属于任何请求或响应字段。
   contact:
@@ -384,6 +387,133 @@ paths:
         '409': {$ref: '#/components/responses/BadRequest'}
         '423': {$ref: '#/components/responses/BadRequest'}
 
+  /api/v1/ladle-preallocation/allocate-ladles:
+    post:
+      tags: [Ladle Preallocation]
+      summary: Allocate concrete ladles without crane scheduling
+      operationId: allocateLadlesOnly
+      description: |
+        Uses the confirmed schedule_start_at / heats[].route / candidate contract.
+        Returns the complete original JSON, merging only ladle_id and necessary
+        allocation_reason into original heats. Metadata, wrapper, timestamps and order
+        are preserved. request_id and casts are optional. Internal estimates, process
+        defaults and proof diagnostics are not inserted as upstream facts. No crane,
+        LLM, baseline registration or reservation writes. Body limit: 2 MiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              anyOf:
+                - $ref: '#/components/schemas/InputLadleOnlyRequest'
+                - $ref: '#/components/schemas/InputLadleOnlyWrappedRequest'
+      responses:
+        '200':
+          description: Every heat assigned in the original message; no public optimization envelope
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/OutputLadleOnlyResponse'
+                  - $ref: '#/components/schemas/OutputLadleOnlyWrappedResponse'
+        '400':
+          description: Consumed field/type/timestamp, ambiguous plan, JSON or body-size violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputLadleOnlyError'
+        '409':
+          description: Conflicting snapshot identities, reservations, or confirmed bindings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputLadleOnlyError'
+        '422':
+          description: Partial or unassigned plan, including all heat rows and reasons
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/OutputLadleOnlyResponse'
+                  - $ref: '#/components/schemas/OutputLadleOnlyWrappedResponse'
+        '503':
+          description: Required dependency/policy unavailable, or search incomplete without a verified binding-preserving plan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputLadleOnlyError'
+        '500':
+          description: Calculation or final replay failed; no unchecked success returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputLadleOnlyError'
+
+  /api/v1/ladle-preallocation/allocate-ladles-options:
+    post:
+      tags: [Ladle Preallocation]
+      summary: Allocate ladles and return ranked single-substitution alternatives
+      operationId: allocateLadleOptions
+      description: |
+        Same request contract, solver and independent replay as allocate-ladles, plus an
+        optional max_options_per_heat. Each heat gains an ordered alternatives array in
+        addition to its primary ladle_id. An alternative is reported only when moving that
+        single heat onto that ladle leaves the whole plan valid under full replay;
+        prefix-only screening is never sufficient. Multiple substitutions are not jointly
+        guaranteed, so downstream must write the chosen ladle_id back and call
+        allocate-ladles, which treats a non-null ladle_id as a hard confirmed binding and
+        returns 409 on conflict. Confirmed-bound heats return an empty alternatives array.
+        Allocation never reserves, persists or calls an LLM. Body limit: 2 MiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              anyOf:
+                - $ref: '#/components/schemas/InputLadleOnlyRequest'
+                - $ref: '#/components/schemas/InputLadleOnlyWrappedRequest'
+      responses:
+        '200':
+          description: Every heat assigned; alternatives carry the same source message
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/OutputLadleOptionsResponse'
+                  - $ref: '#/components/schemas/OutputLadleOptionsWrappedResponse'
+        '400':
+          description: Consumed field/type/timestamp, invalid max_options_per_heat, ambiguous plan, JSON or body-size violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputLadleOnlyError'
+        '409':
+          description: Conflicting snapshot identities, reservations, or confirmed bindings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputLadleOnlyError'
+        '422':
+          description: Partial or unassigned primary plan; every heat row and reason is retained
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/OutputLadleOptionsResponse'
+                  - $ref: '#/components/schemas/OutputLadleOptionsWrappedResponse'
+        '503':
+          description: Required dependency/policy unavailable, or search incomplete without a verified binding-preserving plan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputLadleOnlyError'
+        '500':
+          description: Calculation or final replay failed; no unchecked success returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputLadleOnlyError'
+
 components:
   parameters:
     ScenarioCategory:
@@ -423,6 +553,631 @@ components:
             $ref: '#/components/schemas/OutputErrorResponse'
 
   schemas:
+    InputLadleOnlyOperation: {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "operation",
+        "machine_id"
+      ],
+      "properties": {
+        "operation": {
+          "type": "string",
+          "enum": [
+            "BOF",
+            "LF",
+            "RH",
+            "VD",
+            "VOD",
+            "CC"
+          ]
+        },
+        "machine_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sequence_on_machine": {
+          "description": "When supplied on BOF, all heats on that converter require a complete unique positive integer order. On other stages this is retained metadata."
+        }
+      }
+    }
+
+    InputLadleOnlyHeat: {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "heat_id",
+        "grade",
+        "route",
+        "tap_finish_at"
+      ],
+      "properties": {
+        "heat_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "grade": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ]
+        },
+        "route": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 6,
+          "items": {
+            "$ref": "#/components/schemas/InputLadleOnlyOperation"
+          },
+          "description": "BOF first, CC last, with zero to four supported refining stages."
+        },
+        "tap_finish_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC3339 timestamp with timezone and whole-second precision. Original strings are preserved in the response."
+        },
+        "cast_finish_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional supplied casting completion, after tapping completion. Missing/null completion is estimated internally and is never inserted into or rewritten in the source message.",
+          "nullable": true
+        },
+        "seq": {
+          "description": "Untouched upstream metadata; its JSON type is preserved and it does not define machine or casting order."
+        },
+        "refining_route": {
+          "description": "Original metadata, retained without replacement; route determines process stages."
+        },
+        "cast_id": {
+          "description": "Original metadata. A heat-level cast_id alone does not establish first-cast order."
+        },
+        "ladle_id": {
+          "type": "string",
+          "minLength": 1,
+          "nullable": true,
+          "description": "A supplied non-null value is a hard confirmed binding."
+        },
+        "allocation_reason": {
+          "description": "Allocation-owned field; recalculated for an unassigned heat and removed after successful assignment."
+        }
+      }
+    }
+
+    InputLadleOnlyCast: {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "cast_id",
+        "heat_ids"
+      ],
+      "properties": {
+        "cast_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "heat_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "description": "Optional genuine casting group. Supplied groups partition all request heats; each group uses one CC. All original metadata is preserved."
+    }
+
+    InputLadleOnlyLastUse: {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [],
+      "properties": {
+        "heat_id": {
+          "type": "string",
+          "minLength": 1,
+          "nullable": true
+        },
+        "grade": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "nullable": true
+        },
+        "cast_finish_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC3339 timestamp with timezone and whole-second precision. Original strings are preserved in the response.",
+          "nullable": true
+        }
+      },
+      "nullable": true,
+      "description": "Optional latest known use. Explicit null/unknown does not mean clean history."
+    }
+
+    InputLadleOnlyReservation: {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "use_start_at",
+        "cast_finish_at"
+      ],
+      "properties": {
+        "heat_id": {
+          "type": "string",
+          "minLength": 1,
+          "nullable": true
+        },
+        "grade": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "nullable": true
+        },
+        "use_start_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC3339 timestamp with timezone and whole-second precision. Original strings are preserved in the response."
+        },
+        "cast_finish_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC3339 timestamp with timezone and whole-second precision. Original strings are preserved in the response."
+        },
+        "turnaround_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Inherits plan turnaround if omitted; explicit zero is retained."
+        }
+      },
+      "description": "External unavailable interval ends after casting plus turnaround. Future starts at/after snapshot_at cannot precede candidate available_at (409). Earlier started services belong to snapshot occupation/history and are not counted again."
+    }
+
+    InputLadleOnlyCandidate: {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "ladle_id",
+        "availability_status",
+        "available_at"
+      ],
+      "properties": {
+        "ladle_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lining_material_code": {
+          "type": "string",
+          "minLength": 1,
+          "nullable": true,
+          "description": "Lining material dictionary key. T is an explicit demonstration material; it is not a condition prefix."
+        },
+        "minor_repair_age_heats": {
+          "type": "integer",
+          "minimum": 0,
+          "nullable": true
+        },
+        "major_repair_age_heats": {
+          "type": "integer",
+          "minimum": 0,
+          "nullable": true
+        },
+        "availability_status": {
+          "type": "string",
+          "enum": [
+            "available",
+            "occupied",
+            "maintenance",
+            "offline",
+            "scrapped",
+            "unknown"
+          ]
+        },
+        "available_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC3339 timestamp with timezone and whole-second precision. Original strings are preserved in the response."
+        },
+        "condition_code": {
+          "type": "string",
+          "minLength": 1,
+          "nullable": true,
+          "description": "Optional actual condition such as 20A. A separate candidate grade alias can convey this fact; it is distinct from heats[].grade."
+        },
+        "grade": {
+          "type": "string",
+          "nullable": true,
+          "description": "Optional documented candidate-condition alias, such as 20A; it is not the upstream heat steel grade."
+        },
+        "usage_count": {
+          "type": "integer",
+          "minimum": 0,
+          "nullable": true
+        },
+        "nozzle_used_heats": {
+          "type": "integer",
+          "minimum": 0,
+          "nullable": true
+        },
+        "slide_used_heats": {
+          "type": "integer",
+          "minimum": 0,
+          "nullable": true
+        },
+        "frame_used_heats": {
+          "type": "integer",
+          "minimum": 0,
+          "nullable": true
+        },
+        "argon_ready": {
+          "type": "boolean",
+          "nullable": true
+        },
+        "temperature_celsius": {
+          "type": "number",
+          "nullable": true
+        },
+        "empty_weight_tonnes": {
+          "type": "number",
+          "minimum": 0,
+          "nullable": true
+        },
+        "location_code": {
+          "type": "string",
+          "minLength": 1,
+          "nullable": true
+        },
+        "empty_storage_location_code": {
+          "type": "string",
+          "minLength": 1,
+          "nullable": true
+        },
+        "last_use": {
+          "$ref": "#/components/schemas/InputLadleOnlyLastUse"
+        },
+        "history_assumption": {
+          "type": "string",
+          "enum": [
+            "unknown",
+            "clean"
+          ]
+        },
+        "reservations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/InputLadleOnlyReservation"
+          }
+        },
+        "data_source": {
+          "type": "string",
+          "enum": [
+            "provided",
+            "assumed"
+          ]
+        }
+      },
+      "description": "The approved minimal example supplies six fields: identity, lining, minor/major repair ages, availability status and time. Missing required lining/age facts yield process exclusion. Extra absent process facts use internal versioned defaults only in assumed mode; explicit null/false/zero/unknown are authoritative."
+    }
+
+    InputLadleOnlyBinding: {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "heat_id",
+        "ladle_id"
+      ],
+      "properties": {
+        "heat_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ladle_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+
+    InputLadleOnlyRequest: {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "schedule_start_at",
+        "heats",
+        "ladles"
+      ],
+      "properties": {
+        "schedule_start_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "First blowing start, exactly 08:00 in its supplied timezone. An explicit service configuration may substitute for this field in in-process use; no current-date inference."
+        },
+        "turnaround_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "turnaround_time": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Documented alias for turnaround_seconds. When both occur, they must be equal; both original fields are preserved."
+        },
+        "heats": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/components/schemas/InputLadleOnlyHeat"
+          }
+        },
+        "ladles": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/components/schemas/InputLadleOnlyCandidate"
+          }
+        },
+        "casts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/components/schemas/InputLadleOnlyCast"
+          }
+        },
+        "snapshot_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC3339 timestamp with timezone and whole-second precision. Original strings are preserved in the response."
+        },
+        "confirmed_bindings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/InputLadleOnlyBinding"
+          }
+        },
+        "request_id": {
+          "description": "Optional upstream metadata, preserved. The service manages its internal correlation identifier."
+        },
+        "machine_heat_counts": {
+          "description": "Original upstream machine statistics, preserved."
+        },
+        "solver_options": {
+          "description": "Inert upstream metadata, preserved without changing server-owned solver controls."
+        },
+        "max_options_per_heat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10,
+          "description": "Options route only. Maximum number of ranked alternative ladles per heat; defaults to 3. Inherited from wrapper ancestors like other configuration fields. Value 0 disables alternatives. Inert metadata on allocate-ladles."
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "turnaround_seconds"
+          ]
+        },
+        {
+          "required": [
+            "turnaround_time"
+          ]
+        }
+      ],
+      "description": "Canonical root plan. request_id and casts are optional. Unknown metadata is preserved at every level; consumed fields still undergo strict runtime validation."
+    }
+
+    InputLadleOnlyWrappedRequest: {
+      "type": "object",
+      "additionalProperties": true,
+      "not": {
+        "required": [
+          "heats"
+        ],
+        "properties": {
+          "heats": {"type": "array"}
+        }
+      },
+      "description": "Original wrapper containing exactly one object with a heats array, possibly nested in objects or arrays. Consumed configuration/candidate fields are resolved on that plan or its ancestors, never unrelated siblings. Runtime validates the unique plan and consumed fields; this generic wrapper schema cannot express arbitrary-depth uniqueness."
+    }
+
+    OutputLadleOnlyHeat: {
+      "allOf": [
+        {
+          "$ref": "#/components/schemas/InputLadleOnlyHeat"
+        },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "required": [
+            "ladle_id"
+          ],
+          "properties": {
+            "ladle_id": {
+              "type": "string",
+              "minLength": 1,
+              "nullable": true
+            },
+            "allocation_reason": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Concise Chinese explanation for an unassigned heat; explains incomplete search if there is no full-allocation proof."
+            }
+          }
+        }
+      ],
+      "description": "Exactly the original heat plus allocation-owned ladle_id and, if unassigned, allocation_reason. Every other field, type, timestamp string and order is preserved."
+    }
+
+    OutputLadleOnlyResponse: {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "heats"
+      ],
+      "properties": {
+        "heats": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/components/schemas/OutputLadleOnlyHeat"
+          }
+        }
+      },
+      "description": "Original canonical plan with allocations merged into heats. No assignments or diagnostic envelope is added. Candidate snapshots, casts, statistics, source timestamps and metadata remain unchanged."
+    }
+
+    OutputLadleOnlyWrappedResponse: {
+      "type": "object",
+      "additionalProperties": true,
+      "not": {
+        "required": [
+          "heats"
+        ],
+        "properties": {
+          "heats": {"type": "array"}
+        }
+      },
+      "description": "Exactly the original wrapper. Only ladle_id/allocation_reason on the uniquely located original heat objects are managed by allocation; private normalized diagnostics and derived timestamps are never inserted."
+    }
+
+    OutputLadleOptionsHeat: {
+      "allOf": [
+        {
+          "$ref": "#/components/schemas/OutputLadleOnlyHeat"
+        },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "required": [
+            "alternatives"
+          ],
+          "properties": {
+            "alternatives": {
+              "type": "array",
+              "maxItems": 10,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Ladle IDs in recommended order, never including the heat's own primary ladle_id. Each entry is valid only as a single substitution; the array is empty for a confirmed-bound heat or when no alternative survives full replay."
+            }
+          }
+        }
+      ],
+      "description": "The original heat plus ladle_id, optional allocation_reason, and ordered alternatives. Scores are internal and never published."
+    }
+
+    OutputLadleOptionsResponse: {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "heats",
+        "allocation_options"
+      ],
+      "properties": {
+        "heats": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/components/schemas/OutputLadleOptionsHeat"
+          }
+        },
+        "allocation_options": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "complete",
+                "truncated"
+              ],
+              "description": "truncated means the internal replay budget stopped the search early; already returned alternatives remain valid and unlisted ones may exist."
+            },
+            "max_options_per_heat": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10,
+              "description": "Effective upper bound applied to every heat's alternatives array."
+            }
+          },
+          "description": "Option-search status stays distinct from allocation status so truncation is never mistaken for 'no alternatives exist'."
+        }
+      },
+      "description": "Original canonical plan with allocations and alternatives merged into heats, plus an explicit option-search status."
+    }
+
+    OutputLadleOptionsWrappedResponse: {
+      "type": "object",
+      "additionalProperties": true,
+      "not": {
+        "required": [
+          "heats"
+        ],
+        "properties": {
+          "heats": {"type": "array"}
+        }
+      },
+      "description": "Exactly the original wrapper with ladle_id, allocation_reason, alternatives and allocation_options managed on the uniquely located plan object."
+    }
+
+    OutputLadleOnlyError: {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "error"
+      ],
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "error_code": {
+          "type": "string"
+        },
+        "field": {
+          "type": "string",
+          "nullable": true
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1,
+          "nullable": true
+        },
+        "error_type": {
+          "type": "string"
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+
     InputSimulationRequest:
       type: object
       description: 扰动模拟输入。字段省略时使用当前默认受控场景。

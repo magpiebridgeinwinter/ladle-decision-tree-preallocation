@@ -218,6 +218,29 @@ def preference_score(heat: dict[str, Any], ladle: dict[str, Any], state: dict[st
     return 10000 - material_rank * 2000 + temperature_part + min(usage, 1000) - min(nozzle, 1000)
 
 
+def prior_service_state(heat: dict[str, Any], ladle_id: str, ladle: dict[str, Any],
+                        assignments: dict[str, str], heats: dict[str, dict[str, Any]],
+                        request: dict[str, Any], policy: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[int, int]]]:
+    """Reconstruct one ladle's state and occupation before a single service.
+
+    The target heat is excluded from both its own history and occupation, so a
+    caller can ask what a candidate ladle could accept at that moment. This is
+    only the prefix view: it does not prove the ladle's later services survive.
+    """
+    state = initial_state(ladle, request, policy)
+    earlier = [heats[h] for h, l in assignments.items()
+               if l == ladle_id and h != heat["heat_id"] and heats[h]["use_start_at"] < heat["use_start_at"]]
+    prior_fixed = [r for r in ladle.get("reservations", [])
+                   if request["snapshot_at"] <= r["use_start_at"] < heat["use_start_at"]]
+    events = earlier + prior_fixed
+    events.sort(key=lambda e: e["use_start_at"])
+    for event in events:
+        state = advance_state(state, event, ladle, request)
+    occupied = [(heats[h]["use_start_at"], heat_ready_at(heats[h], request))
+                for h, l in assignments.items() if l == ladle_id and h != heat["heat_id"]]
+    return state, occupied
+
+
 def replay_plan(request: dict[str, Any], policy: dict[str, Any], assignments: dict[str, str], *, include_rejections: bool = True) -> dict[str, Any]:
     """Check all assignments and reconstruct selected-service state traces."""
     heats = {h["heat_id"]: h for h in request["heats"]}
@@ -271,17 +294,9 @@ def replay_plan(request: dict[str, Any], policy: dict[str, Any], assignments: di
         for heat in request["heats"]:
             rejected = []
             for ladle_id, ladle in ladles.items():
-                state = initial_state(ladle, request, policy)
-                earlier = [heats[h] for h, l in assignments.items()
-                           if l == ladle_id and h != heat["heat_id"] and heats[h]["use_start_at"] < heat["use_start_at"]]
-                prior_fixed = [r for r in ladle.get("reservations", [])
-                               if request["snapshot_at"] <= r["use_start_at"] < heat["use_start_at"]]
-                events = earlier + prior_fixed
-                events.sort(key=lambda e: e["use_start_at"])
-                for event in events:
-                    state = advance_state(state, event, ladle, request)
-                occupied = [(heats[h]["use_start_at"], heat_ready_at(heats[h], request))
-                            for h, l in assignments.items() if l == ladle_id and h != heat["heat_id"]]
+                state, occupied = prior_service_state(
+                    heat, ladle_id, ladle, assignments, heats, request, policy
+                )
                 codes = evaluate_rules(heat, ladle, state, request, policy, occupied=occupied)
                 if codes:
                     rejected.append({"ladle_id": ladle_id, "codes": codes})

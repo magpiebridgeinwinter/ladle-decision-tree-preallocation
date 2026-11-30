@@ -32,7 +32,7 @@ from ladle_preallocation.llm.config import load_runtime_config
 from ladle_preallocation.offline_scenarios import ScenarioRepository
 from ladle_preallocation.offline_scenarios.validation import ScenarioValidationPolicy, ScenarioValidator
 from ladle_preallocation.preallocation_api import allocate_preallocation, normalize_preallocation_request
-from ladle_preallocation.ladle_only_api import allocate_ladles
+from ladle_preallocation.ladle_only_api import allocate_ladle_options, allocate_ladles
 from ladle_preallocation.production_rescheduling import (
     ProductionRepository,
     ProductionReschedulingError,
@@ -49,7 +49,9 @@ DEFAULT_SCENARIO_DB = ROOT / "outputs/offline_scenarios/ladle_scenarios.sqlite3"
 DEFAULT_PRODUCTION_DB = ROOT / "outputs/production_rescheduling.sqlite3"
 LOGGER = logging.getLogger("visualization-server")
 LADLE_ONLY_ROUTE = "/api/v1/ladle-preallocation/allocate-ladles"
+LADLE_OPTIONS_ROUTE = "/api/v1/ladle-preallocation/allocate-ladles-options"
 MAX_LADLE_ONLY_BODY_BYTES = 2 * 1024 * 1024
+LADLE_JSON_ROUTES = {LADLE_ONLY_ROUTE, LADLE_OPTIONS_ROUTE}
 
 
 def _reject_ladle_json_constant(_value: str) -> None:
@@ -203,18 +205,18 @@ class DemoHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler contract
         path = urlparse(self.path).path
-        supported = {"/api/simulate", "/api/v1/ladle-preallocation/allocate", "/api/v1/ladle-preallocation/disturbances", LADLE_ONLY_ROUTE}
+        supported = {"/api/simulate", "/api/v1/ladle-preallocation/allocate", "/api/v1/ladle-preallocation/disturbances", LADLE_ONLY_ROUTE, LADLE_OPTIONS_ROUTE}
         is_revision_action = path.startswith("/api/v1/ladle-preallocation/revisions/") and (path.endswith("/confirm") or path.endswith("/publish"))
         if path not in supported and not is_revision_action:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            body_limit = MAX_LADLE_ONLY_BODY_BYTES if path == LADLE_ONLY_ROUTE else 64 * 1024
+            body_limit = MAX_LADLE_ONLY_BODY_BYTES if path in LADLE_JSON_ROUTES else 64 * 1024
             if length <= 0 or length > body_limit:
                 raise ValueError("request body size out of range")
             raw_body = self.rfile.read(length).decode("utf-8")
-            if path == LADLE_ONLY_ROUTE:
+            if path in LADLE_JSON_ROUTES:
                 payload = json.loads(raw_body, parse_constant=_reject_ladle_json_constant)
             else:
                 payload = json.loads(raw_body)
@@ -225,6 +227,8 @@ class DemoHandler(SimpleHTTPRequestHandler):
             return
         if path == LADLE_ONLY_ROUTE:
             status, body = allocate_ladles(payload)
+        elif path == LADLE_OPTIONS_ROUTE:
+            status, body = allocate_ladle_options(payload)
         elif path == "/api/v1/ladle-preallocation/allocate":
             status, body = allocate_preallocation(payload)
             if status in {200, 422} and body.get("allocation_version"):

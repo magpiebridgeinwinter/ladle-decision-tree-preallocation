@@ -5,8 +5,15 @@
 !.env.local.example
 .idea/
 .venv/
+.research-deps/
 __pycache__/
 *.py[cod]
+
+# 临时构建与图表中间产物
+.tmp/
+.tmp-*/
+.chart-data-*/
+*.inspect.ndjson
 
 # 公司生产数据和可追溯的配包明细仅保留在本机。
 data/*.xlsx
@@ -14,6 +21,14 @@ outputs/*.xlsx
 outputs/*.csv
 outputs/*.json
 outputs/*.ndjson
+
+# 周报、汇报材料与桌面临时文件不提交
+data/desktop_data/
+*周报*.docx
+*报告*.docx
+outputs/weekly_*/
+outputs/report_*/
+*-desktop-full.png
 # code-organizer: 生成产物/缓存目录
 outputs/
 dist/

@@ -19,6 +19,7 @@ This directory contains guidelines for backend development. Fill in each file wi
 | [Error Handling](./error-handling.md) | Error types, handling strategies | To fill |
 | [Quality Guidelines](./quality-guidelines.md) | Code standards and local-rescheduling contract | Partially filled |
 | [Logging Guidelines](./logging-guidelines.md) | Structured logging, log levels | To fill |
+| [Heuristic Research](./heuristic-research.md) | Public-source reproduction, bounded evolution and fixed-plan research | Filled |
 
 ---
 

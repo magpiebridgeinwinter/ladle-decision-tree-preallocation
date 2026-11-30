@@ -23,6 +23,7 @@ from ladle_preallocation.llm.config import load_runtime_config
 from ladle_preallocation.llm.react_agent import ReActRescheduler
 from ladle_preallocation.preallocation_api import NormalizedPreallocation, normalize_preallocation_request
 from ladle_preallocation.response.controller import TieredResponseController
+from ladle_preallocation.sqlite_connection import ClosingConnection
 
 
 EVENT_ALIASES = {
@@ -155,7 +156,7 @@ class ProductionRepository:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=10)
+        connection = sqlite3.connect(self.path, timeout=10, factory=ClosingConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA journal_mode=WAL")
         return connection

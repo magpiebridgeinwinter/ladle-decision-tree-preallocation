@@ -385,9 +385,9 @@ class TestReActRescheduler:
 
 class TestBatchRunner:
 
-    def test_batch_with_no_llm(self, multi_crane_baseline):
+    def test_batch_with_no_llm(self, multi_crane_baseline, tmp_path):
         heats, ladles, cranes, assignments = multi_crane_baseline
-        config = BatchConfig(num_scenarios=5, seed=42)
+        config = BatchConfig(num_scenarios=5, seed=42, output_dir=str(tmp_path))
         runner = BatchRunner(config=config)
         # Inject single-crane disturbance manually since batch runner does this internally
         # Actually, the runner uses random disturbances - let's just verify it runs
@@ -397,9 +397,9 @@ class TestBatchRunner:
         # No LLM configured, so 0 attempted
         assert result.summary["llm_attempted"] == 0
 
-    def test_markdown_report(self, multi_crane_baseline):
+    def test_markdown_report(self, multi_crane_baseline, tmp_path):
         heats, ladles, cranes, assignments = multi_crane_baseline
-        config = BatchConfig(num_scenarios=3, seed=42)
+        config = BatchConfig(num_scenarios=3, seed=42, output_dir=str(tmp_path))
         runner = BatchRunner(config=config)
         result = runner.run(heats, ladles, cranes, assignments)
         report = result.markdown_report()
@@ -415,7 +415,7 @@ class TestBatchRunner:
         json_file = tmp_path / "three_way_comparison.json"
         assert md_file.exists()
         assert json_file.exists()
-        assert "三路对比" in md_file.read_text()
+        assert "三路对比" in md_file.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

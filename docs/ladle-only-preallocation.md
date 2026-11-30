@@ -15,6 +15,10 @@ The execution system owns acceptance, reservations, current occupation, and
 crane dispatch. This service calculates a proposal without database writes,
 production baseline registration, or LLM calls.
 
+`POST /api/v1/ladle-preallocation/allocate-ladles-options` uses the same contract
+and solver but also ranks alternative ladles per heat, for downstream to choose
+from. See [Alternative ladles per heat](#alternative-ladles-per-heat).
+
 ## Executable examples
 
 From the repository root in PowerShell:
@@ -309,6 +313,84 @@ ancestors, and returns the same wrapper. It never obtains configuration from
 unrelated sibling objects. Two possible plans are rejected with HTTP 400 rather
 than selecting one silently. Unrelated metadata such as `heats: "caption"` is retained
 and does not create a second plan.
+
+## Alternative ladles per heat
+
+`POST /api/v1/ladle-preallocation/allocate-ladles-options` answers a different
+question on the same plan: not "which ladle?", but "which ladles could this heat
+take?". The request contract is identical, with one optional addition:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `max_options_per_heat` | Integer 0–10, default 3 | Upper bound on ranked alternatives per heat; `0` disables them |
+
+Like other configuration fields, it is inherited from wrapper ancestors. Booleans,
+negatives, non-integers and values above 10 return HTTP 400 before any solving
+starts.
+
+The response is still the original message. Each heat gains an `alternatives`
+array beside its primary `ladle_id`:
+
+```json
+{
+  "heat_id": "H0001",
+  "grade": 1,
+  "route": [{"operation": "BOF", "machine_id": "M0"}],
+  "tap_finish_at": "2026-10-30T08:20:00+08:00",
+  "ladle_id": "ST22",
+  "alternatives": ["ST56", "ST30"]
+}
+```
+
+Order is the recommendation order; scores stay internal and are never published.
+An unassigned heat keeps `ladle_id: null` and its `allocation_reason`, and still
+gets alternatives when a ladle can rescue it. A heat bound by a non-null
+`ladle_id` or a `confirmed_bindings` entry returns `"alternatives": []`, because
+no substitute is legal.
+
+The plan object also carries the search status:
+
+```json
+"allocation_options": {"status": "complete", "max_options_per_heat": 3}
+```
+
+`status: "truncated"` means the internal replay budget stopped the search early.
+Alternatives already returned remain valid; more may exist. Truncation depends on
+heat order, so later heats are likelier to be cut short.
+
+### What an alternative guarantees
+
+An alternative means exactly one thing: **moving this single heat onto that ladle
+leaves the whole plan valid**, verified by replaying every heat, every occupation
+interval and every state transition from the original snapshot. Cheaper prefix
+screening is used only to prune; it is never sufficient on its own, because
+inserting a service changes that ladle's previous-steel history, thermal clock and
+lifetime counters for every later heat it serves.
+
+It does **not** guarantee that substituting several heats at once still holds.
+
+### Downstream must confirm multiple choices
+
+`alternatives` is a suggestion; `allocate-ladles` remains the commitment. After
+choosing, write the selected identity into `heats[].ladle_id` and call
+`allocate-ladles` again. That route treats a non-null `ladle_id` as a hard
+confirmed binding and returns HTTP 409 when the combined choice is impossible:
+
+```powershell
+curl.exe -i -X POST http://127.0.0.1:4173/api/v1/ladle-preallocation/allocate-ladles `
+  -H "Content-Type: application/json" `
+  --data-binary "@docs/examples/ladle-only-options-response.json"
+```
+
+Status codes and the error envelope match `allocate-ladles` exactly: 200 complete,
+422 partial or unassigned primary plan, 400 invalid field, 409 snapshot or binding
+conflict, 503 unavailable dependency or incomplete search, 500 failed calculation
+or replay. Neither route reserves ladles, writes a database, registers a baseline,
+or calls an LLM.
+
+| Case | Request | Actual public response |
+|---|---|---|
+| Two heats with two spare candidates | [request](examples/ladle-only-options-request.json) | [response](examples/ladle-only-options-response.json) |
 
 ## PLAN identity fixture and validation
 
