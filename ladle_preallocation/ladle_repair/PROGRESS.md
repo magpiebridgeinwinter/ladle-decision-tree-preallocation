@@ -80,6 +80,13 @@
 - **开关**：`--allow-moves`，默认关闭；输出前缀 `ladle_moves_`
 - **详情**：[技术设计与结果](../../docs/ladle-repair-repair-escape-design.md)
 
+### 混合扰动连续重配复测（11-30）
+
+- **修正**：序列实验只统计非锁定炉次的残留违规，既成事实不算规则失败
+- **结果**：混合扰动下最优是原包优先（175 次），最大余量 459 次；腾挪在纯推迟下 0 次触发
+- **入口**：`python -m ladle_preallocation.ladle_repair.sequence_benchmark`
+- **详情**：[结果与结论](../../docs/ladle-repair-sequence-mixed-result.md)
+
 ## 已知限制
 
 1. **扰动类型窄**：时间推迟与钢包侧扰动已建模；转炉延迟、连铸延迟、插单未建模
@@ -160,5 +167,6 @@ print(result.total_changed, result.feasible)
 | `evolve_sequence.py` | 200 | 序贯目标 GP、CLI |
 | `scenarios.py` | 480 | 场景生成器 |
 | `escape.py` | 190 | 腾挪：递归清空、迁移推导、护栏 |
+| `sequence_benchmark.py` | 110 | 混合扰动 × 腾挪的四条件基准 |
 
 **最后更新：2026-11-30**
