@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研图示风格"
+  short_description: "白底衬线、细轴与紧凑子图，将科研机制和真实数据画清楚"
+  default_prompt: "使用 $academic-figure-style 将我的研究内容绘制成少文字、可追溯的科研图，先交付独立图，再按需放入 PPT。"
