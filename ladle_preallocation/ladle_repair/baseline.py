@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+from .escape import apply_ejection, find_ejection
 from .impact import apply_assignments, changed_heats, replay
 from .model import DayPlan, HeatRecord, usability_violation
 
@@ -46,13 +47,20 @@ def _order(plan: DayPlan, scope: list[str]) -> list[HeatRecord]:
 
 
 def _repair(plan: DayPlan, scope: list[str], locked: dict[str, str],
-            choose: Callable[[HeatRecord, list[str], dict[str, str]], str | None]) -> dict[str, str] | None:
+            choose: Callable[[HeatRecord, list[str], dict[str, str]], str | None], *,
+            allow_moves: bool = False,
+            log: list | None = None) -> dict[str, str] | None:
     """Assign the scope in time order, widening the scope when it is cramped.
 
     A heat outside the current scope keeps its original ladle; if that leaves no
     feasible candidate, the caller widens the neighbourhood instead of failing.
     Heats that are already legal on their original ladle are not re-decided, so
     "leave it alone unless it is broken" is preserved.
+
+    ``allow_moves`` enables ejection (see ``escape.py``): when a heat has no free
+    ladle, occupants of a candidate ladle are relocated, recursively if needed.
+    The relocations count as changes, because the caller scores against
+    ``plan.baseline``.
     """
     working = apply_assignments(plan, {}, locked)
     for heat in _order(plan, [h for h in scope if h not in locked]):
@@ -63,7 +71,18 @@ def _repair(plan: DayPlan, scope: list[str], locked: dict[str, str],
         ladle_ids = [ladle.ladle_id for ladle in plan.ladles
                      if feasible(plan, working, heat, ladle.ladle_id)]
         if not ladle_ids:
-            return None
+            if not allow_moves:
+                return None
+            ejection = find_ejection(plan, working, heat, locked=locked)
+            if ejection is None:
+                return None
+            working = apply_ejection(working, ejection)
+            if log is not None:
+                log.append(ejection)
+            ladle_ids = [ladle.ladle_id for ladle in plan.ladles
+                         if feasible(plan, working, heat, ladle.ladle_id)]
+            if not ladle_ids:
+                return None
         choice = choose(heat, ladle_ids, working)
         if choice is None:
             return None
@@ -88,15 +107,17 @@ def _slack_for(plan: DayPlan, assignments: dict[str, str], heat: HeatRecord, lad
     return min(gap_before, gap_after)
 
 
-def repair_keep_first(plan: DayPlan, scope: list[str], locked: dict[str, str]) -> dict[str, str] | None:
+def repair_keep_first(plan: DayPlan, scope: list[str], locked: dict[str, str], *,
+                      allow_moves: bool = False, log: list | None = None) -> dict[str, str] | None:
     """Human baseline 1: keep each heat on its original ladle whenever legal."""
     def choose(heat, options, working):
         original = _original(heat, plan)
         return original if original in options else options[0]
-    return _repair(plan, scope, locked, choose)
+    return _repair(plan, scope, locked, choose, allow_moves=allow_moves, log=log)
 
 
-def repair_max_slack(plan: DayPlan, scope: list[str], locked: dict[str, str]) -> dict[str, str] | None:
+def repair_max_slack(plan: DayPlan, scope: list[str], locked: dict[str, str], *,
+                     allow_moves: bool = False, log: list | None = None) -> dict[str, str] | None:
     """Human baseline 2: keep the original ladle if legal, else the roomiest one."""
     def choose(heat, options, working):
         ranked = sorted(options, key=lambda ladle_id: (
@@ -104,15 +125,16 @@ def repair_max_slack(plan: DayPlan, scope: list[str], locked: dict[str, str]) ->
             -_slack_for(plan, working, heat, ladle_id),
             ladle_id))
         return ranked[0]
-    return _repair(plan, scope, locked, choose)
+    return _repair(plan, scope, locked, choose, allow_moves=allow_moves, log=log)
 
 
-def repair_greedy(plan: DayPlan, scope: list[str], locked: dict[str, str]) -> dict[str, str] | None:
+def repair_greedy(plan: DayPlan, scope: list[str], locked: dict[str, str], *,
+                  allow_moves: bool = False, log: list | None = None) -> dict[str, str] | None:
     """Human baseline 3: least busy ladle first (spreads load, may churn)."""
     def choose(heat, options, working):
         counts = {ladle_id: sum(1 for value in working.values() if value == ladle_id) for ladle_id in options}
         return sorted(options, key=lambda ladle_id: (counts[ladle_id], ladle_id))[0]
-    return _repair(plan, scope, locked, choose)
+    return _repair(plan, scope, locked, choose, allow_moves=allow_moves, log=log)
 
 
 def score_repair(plan: DayPlan, before: dict[str, str], assignments: dict[str, str], *,

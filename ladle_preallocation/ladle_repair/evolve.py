@@ -18,6 +18,7 @@ from typing import Callable
 import numpy as np
 
 from ..research.rules import load_rule
+from .escape import apply_ejection, find_ejection
 from .features import COLUMNS, DESCRIPTION, WIDTH, LadleState, build_rows
 from .impact import analyze_impact, changed_heats, replay, widen_scope
 from .model import DayPlan
@@ -103,7 +104,8 @@ def stress_instances(days: tuple[str, ...], keep_count: int, *, pool: str = "tig
     return instances
 
 
-def repair_with_score(instance: Instance, score: Callable[[np.ndarray], np.ndarray]) -> dict[str, str] | None:
+def repair_with_score(instance: Instance, score: Callable[[np.ndarray], np.ndarray], *,
+                      allow_moves: bool = False, log: list | None = None) -> dict[str, str] | None:
     plan = instance.plan
     state = LadleState(plan)
     in_scope = set(instance.scope)
@@ -121,7 +123,22 @@ def repair_with_score(instance: Instance, score: Callable[[np.ndarray], np.ndarr
     for heat in order:
         candidates = [ladle.ladle_id for ladle in plan.ladles if state.free(ladle.ladle_id, heat)]
         if not candidates:
-            return None
+            if not allow_moves:
+                return None
+            ejection = find_ejection(plan, assignments, heat, locked=instance.locked)
+            if ejection is None:
+                return None
+            # Rebuild the occupancy book after moving the occupants: it is O(n)
+            # but ejections are rare, and a stale book would silently admit a clash.
+            assignments = apply_ejection(assignments, ejection)
+            if log is not None:
+                log.append(ejection)
+            state = LadleState(plan)
+            for heat_id, ladle_id in assignments.items():
+                state.book(ladle_id, heats[heat_id])
+            candidates = [ladle.ladle_id for ladle in plan.ladles if state.free(ladle.ladle_id, heat)]
+            if not candidates:
+                return None
         rows = build_rows(plan, state, heat, candidates, baseline=plan.baseline)
         values = np.asarray(score(rows.copy()), dtype=float)
         if values.shape != (len(candidates),) or not np.isfinite(values).all():

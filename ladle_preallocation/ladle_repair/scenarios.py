@@ -132,18 +132,25 @@ def _plan_path() -> Path:
     return Path(__file__).resolve().parents[2] / "data/PLAN(1)_预配包输入.xlsx"
 
 
-def _best_over_levels(run, plan: DayPlan, base_scope: list[str], locked: dict[str, str]):
+def _best_over_levels(run, plan: DayPlan, base_scope: list[str], locked: dict[str, str],
+                      *, allow_moves: bool = False):
     """Run one method at every scope level and keep the lexicographically best.
 
     Every method gets the same widening ladder, so a difference in outcomes
     reflects the rule, not a different amount of search room.
+
+    The ejection log is taken from the winning level only; it is reported, not
+    scored, because ``changed`` already counts every moved binding.
     """
     best = None
     total = 0.0
+    ejections: list = []
     for level in (0, 1, 2):
         scope = widen_scope(plan, base_scope, locked, level=level)
+        log: list = []
         started = time.perf_counter()
-        assignments = run(plan, scope, locked)
+        assignments = (run(plan, scope, locked, allow_moves=True, log=log) if allow_moves
+                       else run(plan, scope, locked))
         total += time.perf_counter() - started
         if assignments is None:
             continue
@@ -152,9 +159,10 @@ def _best_over_levels(run, plan: DayPlan, base_scope: list[str], locked: dict[st
         key = (changed, level)
         if best is None or key < best[0]:
             best = (key, assignments, level)
+            ejections = log
     if best is None:
-        return None, 2, total
-    return best[1], best[2], total
+        return None, 2, total, []
+    return best[1], best[2], total, ejections
 
 
 METHODS = {
@@ -187,7 +195,7 @@ def run_scenario(scenario: Scenario, *, window_seconds: int = 10800,
         return result
 
     for name, repair in METHODS.items():
-        assignments, level, elapsed = _best_over_levels(repair, plan, impact.scope, locked)
+        assignments, level, elapsed, _ = _best_over_levels(repair, plan, impact.scope, locked)
         if assignments is None:
             result["methods"][name] = {"feasible": False, "reason": "no_feasible_candidate",
                                        "seconds": round(elapsed, 5), "scope_level": level}
@@ -407,7 +415,7 @@ def _residual(plan: DayPlan, assignments: dict[str, str], locked: dict[str, str]
 
 
 def run_ladle_scenario(scenario: Scenario, *, window_seconds: int = 10800,
-                       cpsat_limit: float = 5.0) -> dict:
+                       cpsat_limit: float = 5.0, allow_moves: bool = False) -> dict:
     """Same ladder and the same four methods as :func:`run_scenario`.
 
     Two differences in scoring, both to keep the comparison honest:
@@ -448,13 +456,16 @@ def run_ladle_scenario(scenario: Scenario, *, window_seconds: int = 10800,
         return entry
 
     for name, repair in METHODS.items():
-        assignments, level, elapsed = _best_over_levels(repair, plan, impact.scope, locked)
+        assignments, level, elapsed, ejections = _best_over_levels(
+            repair, plan, impact.scope, locked, allow_moves=allow_moves)
         if assignments is None:
             result["methods"][name] = {"feasible": False, "reason": "no_feasible_candidate",
                                        "seconds": round(elapsed, 5), "scope_level": level}
             continue
         entry = scored_entry(assignments)
-        entry.update({"seconds": round(elapsed, 5), "scope_level": level})
+        entry.update({"seconds": round(elapsed, 5), "scope_level": level,
+                      "ejections": [e.as_dict() for e in ejections],
+                      "ejected_heats": sum(len(e.moves) for e in ejections)})
         result["methods"][name] = entry
 
     started = time.perf_counter()
@@ -507,6 +518,17 @@ def summarize_ladle(rows: list[dict]) -> tuple[dict, dict]:
             }
         by_kind[kind] = block
     summary["by_kind"] = by_kind
+    # Ejection accounting: how often solving required moving an unaffected heat,
+    # and how many heats that took. Reported next to (not inside) the change count.
+    moves = [row["methods"][name].get("ejected_heats", 0)
+             for row in assisted for name in names if row["methods"].get(name, {}).get("feasible")]
+    summary["ejections"] = {
+        "runs": len(moves),
+        "runs_with_moves": sum(1 for m in moves if m),
+        "mean_heats_moved_when_used": (round(statistics.fmean([m for m in moves if m]), 2)
+                                       if any(moves) else 0.0),
+        "max_heats_moved": max(moves, default=0),
+    }
 
     summary["assumptions"] = {
         "controlled_injection": "所有钢包侧扰动均为离线受控注入，非真实生产事件",
@@ -525,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pool", default="both", choices=("both", "random", "tight"))
     parser.add_argument("--disturbance", default="time", choices=("time", "ladle"),
                         help="time=推迟/出钢延长（原基准，默认）；ladle=钢包不可用/损坏/降级")
+    parser.add_argument("--allow-moves", action="store_true",
+                        help="启用腾挪：无可用钢包时级联挪开占位炉次（仅 ladle 模式生效）")
     parser.add_argument("--out", default="outputs/ladle_repair_benchmark")
     args = parser.parse_args(argv)
 
@@ -536,12 +560,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.disturbance == "ladle":
         scenarios = build_ladle_scenarios(seed=args.seed)
-        rows = [run_ladle_scenario(scenario, cpsat_limit=args.cpsat_limit) for scenario in scenarios]
+        rows = [run_ladle_scenario(scenario, cpsat_limit=args.cpsat_limit,
+                                   allow_moves=args.allow_moves) for scenario in scenarios]
         summary, timing = summarize_ladle(rows)
-        dump("ladle_scenarios.json", [s.as_dict() for s in scenarios])
-        dump("ladle_results.json", rows)
-        dump("ladle_summary.json", summary)
-        dump("ladle_timing.json", timing)
+        prefix = "ladle_moves_" if args.allow_moves else "ladle_"
+        dump(prefix + "scenarios.json", [s.as_dict() for s in scenarios])
+        dump(prefix + "results.json", rows)
+        dump(prefix + "summary.json", summary)
+        dump(prefix + "timing.json", timing)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
 

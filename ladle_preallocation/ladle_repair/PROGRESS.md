@@ -41,7 +41,7 @@
 
 ## 测试覆盖
 
-**59 项测试通过**（`tests/test_ladle_repair*.py` 17 项 + `tests/test_ladle_disturbance.py` 42 项）
+**73 项测试通过**（`tests/test_ladle_repair*.py` 17 项 + `tests/test_ladle_disturbance.py` 42 项 + `tests/test_repair_escape.py` 14 项）
 
 | 类别 | 测试项 |
 |------|--------|
@@ -71,6 +71,14 @@
 - **结果**：人工规则可行率 90.2%（损坏 70.8%），CP-SAT 100%；都可解时四种方法改包数相同
 - **结论**：失败全部来自"没坏就不动"无法腾位置；CP-SAT 每次多挪 1–2 个未坏炉次
 - **详情**：[技术设计与结果](../../docs/ladle-repair-ladle-disturbance-design.md)
+
+### 执行器腾挪（P3，11-30）
+
+- **根因**：失败源于时间碎片化（峰值占用 75.8%），而非钢包不足
+- **实现**：`escape.py` 有界链式迁移，护栏 locked / lookback / 环检测
+- **结果**：可行率 90.2% → 100%，平均改包 1.52 → 1.90，CP-SAT 1.81
+- **开关**：`--allow-moves`，默认关闭；输出前缀 `ladle_moves_`
+- **详情**：[技术设计与结果](../../docs/ladle-repair-repair-escape-design.md)
 
 ## 已知限制
 
@@ -151,5 +159,6 @@ print(result.total_changed, result.feasible)
 | `sequence.py` | 190 | 连续扰动链路、状态传递 |
 | `evolve_sequence.py` | 200 | 序贯目标 GP、CLI |
 | `scenarios.py` | 480 | 场景生成器 |
+| `escape.py` | 190 | 腾挪：递归清空、迁移推导、护栏 |
 
 **最后更新：2026-11-30**

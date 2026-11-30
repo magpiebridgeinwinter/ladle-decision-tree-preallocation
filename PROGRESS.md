@@ -7,9 +7,9 @@
 | 模块 | 状态 | 说明 |
 |------|------|------|
 | 钢包配包核心决策树 | ✅ 生产就绪 | `ladle_preallocation/decision_tree/`，416 炉次真实数据测试通过 |
-| 钢包配包扰动响应 | 🚧 研究阶段 | `ladle_preallocation/ladle_repair/`，推迟扰动 + 钢包侧扰动（P1）已跑通，时间侧扰动待补充 |
+| 钢包配包扰动响应 | 🚧 研究阶段 | `ladle_preallocation/ladle_repair/`，推迟扰动 + 钢包侧扰动（P1）+ 腾挪修复（P3）已跑通，时间侧扰动待补充 |
 | 评分函数进化框架 | ✅ 完成 | `ladle_preallocation/research/`，支持 EoH 与 GP 两条路径 |
-| 测试覆盖 | ✅ 59 项通过 | `tests/test_ladle_repair*.py`、`tests/test_ladle_disturbance.py` |
+| 测试覆盖 | ✅ 73 项通过 | `tests/test_ladle_repair*.py`、`tests/test_ladle_disturbance.py`、`tests/test_repair_escape.py` |
 
 ## 二、最近完成（2026-11-11 至 2026-11-24）
 
@@ -41,6 +41,14 @@
 - **结果**（102 场景）：人工规则可行率 90.2%，损坏场景仅 70.8%；CP-SAT 100%。失败全部是“没坏就不动”无法腾位置，CP-SAT 每次多挪 1–2 个未坏炉次；都可解时四种方法改包数相同（1.52）
 - **兼容**：时间扰动基准输出逐字节不变；同种子两次运行 summary 逐字节一致
 
+### 2.4 P3 执行器腾挪能力（11-30 完成）
+
+- **文档**：[需求](docs/ladle-repair-repair-escape-requirements.md)、[技术设计与结果](docs/ladle-repair-repair-escape-design.md)
+- **根因**：P1 的失败不是钢包不够（全天峰值占用仅 75.8%），而是碎片化——没有连续 3–5 h 空位，单步腾挪 0 次成功
+- **实现**：有界链式迁移（`escape.py`），先找空地再递归，护栏为 locked / 3 h lookback / 环检测；迁移从分配表差异反推
+- **结果**：可行率 90.2% → **100%**（损坏场景 70.8% → 100%），平均改包 1.52 → 1.90；CP-SAT 1.81，差距约 5%
+- **兼容**：默认关闭；关闭时与 P1 结果逐值一致（仅新增 `ejections` 统计字段）
+
 ## 三、下一步工作（详见飞书文档）
 
 **飞书文档**：[钢包配包扰动响应：现状盘点与分阶段工作计划](https://scn7513emwn2.feishu.cn/wiki/XCTtwP45ii3VHUk0yu2cCDInnZd)
@@ -49,7 +57,7 @@
 |------|------|----------|
 | ~~P1~~ | ~~补钢包侧扰动：不可用、损坏、包况降级~~ | ✅ 11-30 完成 |
 | P2 | 补时间侧扰动：转炉延迟、连铸延迟、插单 | 1 周 |
-| P3 | 显式化"保留不下时选谁"特征；P1 证明执行器还需能主动腾挪未坏炉次 | 3–4 天 |
+| ~~P3~~ | ~~执行器腾挪能力~~ | ✅ 11-30 完成（特征显式化并入 P6 消融） |
 | P4 | 大模型进化对比（需网关密钥） | 待定 |
 | P5 | 打通生产接口 | 1 周 |
 | P6 | 扩规模与消融实验 | 2 周 |
@@ -122,12 +130,19 @@ python -m ladle_preallocation.ladle_repair.evolve_sequence \
 python -m ladle_preallocation.ladle_repair.scenarios --disturbance ladle --out outputs/ladle_repair_ladle_p1
 ```
 
+### 5.4 腾挪基准（P3）
+
+```bash
+python -m ladle_preallocation.ladle_repair.scenarios --disturbance ladle --allow-moves --out outputs/ladle_repair_ladle_p3
+```
+
 ## 六、已知限制
 
 1. **扰动类型窄**：时间推迟与钢包侧扰动已建模；转炉延迟/连铸延迟/插单未建模
 2. **规则取舍偶然**：进化规则只学到"优先原包"，保留不下时依赖编号顺序
 3. **未接生产接口**：独立脚本，未与 `disturbances` API 打通
-4. **样本量小**：训练 2 天、测试 2 天、每序列 6 次推迟
+4. **腾挪贪心且有界**：深度 3、lookback 3 h，超出仍可能无解；与 CP-SAT 差约 5%
+5. **样本量小**：训练 2 天、测试 2 天、每序列 6 次推迟
 
 ## 七、论文与汇报材料
 
