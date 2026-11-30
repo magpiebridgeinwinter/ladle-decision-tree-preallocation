@@ -70,17 +70,20 @@ def prune_ladles(plan: DayPlan, keep_count: int) -> DayPlan:
     rule has something to win.
     """
     from collections import Counter
+    from dataclasses import replace
 
     usage = Counter(plan.baseline.values())
     keep = {ladle_id for ladle_id, _ in usage.most_common(keep_count)}
-    pruned = DayPlan(
-        day=plan.day,
-        heats=plan.heats,
+    # ``replace`` carries every other field (outages, degradations, grade rule)
+    # through, so a ladle-side disturbance is never silently dropped here.
+    pruned = replace(
+        plan,
         ladles=[ladle for ladle in plan.ladles if ladle.ladle_id in keep],
         baseline={h: l for h, l in plan.baseline.items() if l in keep},
-        turnaround_seconds=plan.turnaround_seconds,
-        snapshot_at=plan.snapshot_at,
         confirmed={h: l for h, l in plan.confirmed.items() if l in keep},
+        outages=tuple(o for o in plan.outages if o.ladle_id in keep),
+        degraded={l: g for l, g in plan.degraded.items() if l in keep},
+        degraded_at={l: t for l, t in plan.degraded_at.items() if l in keep},
     )
     return pruned
 

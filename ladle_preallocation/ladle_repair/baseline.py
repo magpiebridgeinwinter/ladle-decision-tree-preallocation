@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Callable
 
 from .impact import apply_assignments, changed_heats, replay
-from .model import DayPlan, HeatRecord
+from .model import DayPlan, HeatRecord, usability_violation
 
 
 def _busy_intervals(plan: DayPlan, assignments: dict[str, str], *, skip: str | None = None) -> dict[str, list[tuple[int, int, str]]]:
@@ -26,6 +26,10 @@ def _busy_intervals(plan: DayPlan, assignments: dict[str, str], *, skip: str | N
 
 
 def feasible(plan: DayPlan, assignments: dict[str, str], heat: HeatRecord, ladle_id: str) -> bool:
+    # Ladle-side state (outage, degradation) first: a ladle that cannot serve the
+    # heat at all is never a candidate, whatever its occupancy looks like.
+    if usability_violation(plan, ladle_id, heat):
+        return False
     start, ready_end = heat.blow_at, heat.release_at + plan.turnaround_seconds
     for other in plan.heats:
         if other.heat_id == heat.heat_id or assignments.get(other.heat_id) != ladle_id:

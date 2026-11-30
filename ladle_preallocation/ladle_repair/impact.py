@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .model import CHANGEABLE, CONFIRMED, EXECUTED, DayPlan, HeatRecord
+from .model import CHANGEABLE, CONFIRMED, EXECUTED, DayPlan, HeatRecord, grade_allows, usability_violation
 
 VIOLATION_CODES = (
     "not_ready",            # predecessor released later than this service starts
@@ -16,6 +16,7 @@ VIOLATION_CODES = (
     "converter_conflict",   # same converter blowing two heats at once
     "unknown_ladle",        # ladle not in the snapshot
     "grade_mismatch",       # ladle grade not acceptable for required grade (assumed rule)
+    "ladle_unavailable",    # ladle sits in an outage during this service
     "unassigned",           # heat has no ladle
 )
 
@@ -38,13 +39,17 @@ class ImpactReport:
     locked: list[str] = field(default_factory=list)
     scope: list[str] = field(default_factory=list)
     violations: list[Violation] = field(default_factory=list)
+    # Violations that fall on executed/confirmed heats: the repairer cannot fix
+    # them, so they are reported separately instead of being mistaken for
+    # changeable impact. They always need a human decision.
+    infeasible_facts: list[Violation] = field(default_factory=list)
 
     @property
     def affected(self) -> list[str]:
         return self.direct + [h for h in self.propagated if h not in self.direct]
 
     def as_dict(self) -> dict:
-        return {
+        row = {
             "direct": self.direct,
             "propagated": self.propagated,
             "unchanged_count": len(self.unchanged),
@@ -52,18 +57,21 @@ class ImpactReport:
             "scope": self.scope,
             "violations": [v.as_dict() for v in self.violations],
         }
+        # Present only when non-empty: time-only disturbances never produce one,
+        # so their published result files stay byte-identical.
+        if self.infeasible_facts:
+            row["infeasible_facts"] = [v.as_dict() for v in self.infeasible_facts]
+        return row
 
 
-def _grade_acceptable(required: str, ladle_grade: str, *, assume: bool) -> bool:
-    """Optional grade rule.
+def _grade_acceptable(required: str, ladle_grade: str) -> bool:
+    """Legacy equality rule, kept for the explicit ``equality`` mode only.
 
     The real workbook's ``required_grade`` and ``current_ladle_grade`` do not
     satisfy a simple equality relation (132 heats request a symbolic grade but
-    only 15 match the assigned ladle's grade), so the rule is OFF by default and
-    reported as an assumption when switched on.
+    only 15 match the assigned ladle's grade), so this rule is not the default;
+    the default is :data:`ladle_preallocation.ladle_repair.model.GRADE_OFF`.
     """
-    if not assume:
-        return True
     required, grade = required.strip(), ladle_grade.strip()
     if not required or required in {"0", "1", "4", "5"}:
         return True
@@ -71,8 +79,12 @@ def _grade_acceptable(required: str, ladle_grade: str, *, assume: bool) -> bool:
 
 
 def replay(plan: DayPlan, assignments: dict[str, str], *,
-           assume_grade_rule: bool = False) -> list[Violation]:
-    """Independently verify a complete assignment against all hard rules."""
+           assume_grade_rule: bool | None = None) -> list[Violation]:
+    """Independently verify a complete assignment against all hard rules.
+
+    ``assume_grade_rule`` is legacy: ``True`` forces the equality rule, ``None``
+    defers to ``plan.grade_rule`` (default off), ``False`` forces it off.
+    """
     heats = plan.by_id()
     ladles = {ladle.ladle_id: ladle for ladle in plan.ladles}
     violations: list[Violation] = []
@@ -84,6 +96,15 @@ def replay(plan: DayPlan, assignments: dict[str, str], *,
             continue
         if ladle_id not in ladles:
             violations.append(Violation(heat.heat_id, "unknown_ladle", ladle_id))
+            continue
+        # Ladle-side state is checked through the single shared entry point, so
+        # an outage or a degradation cannot slip past the authority replay.
+        if usability_violation(plan, ladle_id, heat) == "ladle_unavailable":
+            outages = plan.outages_of(ladle_id)
+            violations.append(Violation(
+                heat.heat_id, "ladle_unavailable",
+                f"{ladle_id} 在 {heat.blow_at}-{heat.release_at + plan.turnaround_seconds}s 不可用"
+                f"（{len(outages)} 段区间）"))
 
     by_ladle: dict[str, list[HeatRecord]] = {}
     for heat in plan.heats:
@@ -101,12 +122,20 @@ def replay(plan: DayPlan, assignments: dict[str, str], *,
             if earlier.blow_at < later.blow_at < earlier.release_at:
                 violations.append(Violation(
                     later.heat_id, "occupation_overlap", f"{ladle_id} 占用区间重叠"))
-    if assume_grade_rule:
+    if assume_grade_rule is True or (assume_grade_rule is None and plan.grade_rule != "off"):
         for heat in plan.heats:
             ladle_id = assignments.get(heat.heat_id)
-            if ladle_id and not _grade_acceptable(heat.required_grade, ladles[ladle_id].grade, assume=True):
+            if not ladle_id or ladle_id not in ladles:
+                continue
+            if assume_grade_rule is True:
+                ok = _grade_acceptable(heat.required_grade, ladles[ladle_id].grade)
+                shown = ladles[ladle_id].grade
+            else:
+                ok = grade_allows(plan, ladle_id, heat.required_grade, blow_at=heat.blow_at)
+                shown = plan.grade_of(ladle_id, heat.blow_at)
+            if not ok:
                 violations.append(Violation(heat.heat_id, "grade_mismatch",
-                                            f"{ladle_id} 包况 {ladles[ladle_id].grade} 不满足 {heat.required_grade}"))
+                                            f"{ladle_id} 包况 {shown} 不满足 {heat.required_grade}"))
     return violations
 
 
@@ -116,18 +145,33 @@ def _converter_ok(heats: list[HeatRecord]) -> bool:
 
 
 def analyze_impact(plan: DayPlan, *, window_seconds: int = 10800,
-                   assume_grade_rule: bool = False) -> ImpactReport:
+                   assume_grade_rule: bool | None = None,
+                   baseline_violations: frozenset[tuple[str, str]] | None = None) -> ImpactReport:
     """Find directly affected heats, propagate along ladle reuse chains, and
-    derive the smallest repair scope that also lets neighbours donate a ladle."""
+    derive the smallest repair scope that also lets neighbours donate a ladle.
+
+    ``baseline_violations`` is the ``{(heat_id, code)}`` set measured *before*
+    the disturbance. When supplied, only newly introduced violations count as
+    impact, which is what makes the assumed grade rule measurable: a pre-existing
+    grade mismatch is not blamed on the downgrade event.
+    """
     report = ImpactReport()
     locked = plan.locked()
     report.locked = sorted(locked)
 
-    # 1) Direct impact: replay the baseline against the updated times.
+    # 1) Direct impact: replay the baseline against the updated times and state.
+    facts: list[Violation] = []
     for violation in replay(plan, plan.baseline, assume_grade_rule=assume_grade_rule):
+        if baseline_violations is not None and (violation.heat_id, violation.code) in baseline_violations:
+            continue
+        if violation.heat_id in locked:
+            # Already executed or confirmed: not repairable, so not impact scope.
+            facts.append(violation)
+            continue
         if violation.heat_id not in report.direct:
             report.direct.append(violation.heat_id)
             report.violations.append(violation)
+    report.infeasible_facts = facts
     direct_changeable = [h for h in report.direct if h not in locked]
 
     # 2) Propagation: a repaired heat may displace the next service on its new

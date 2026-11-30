@@ -24,6 +24,20 @@ UNASSIGNED = "unassigned"
 
 CHANGEABLE = frozenset({PREALLOCATED, UNASSIGNED})
 
+# Ladle-side disturbance kinds. A damaged ladle is an outage that ends at the
+# end of the day; "repaired and back early" is the same outage with an earlier
+# ``end_at``, so the two business readings share one data path.
+UNAVAILABLE = "unavailable"
+DAMAGED = "damage"
+
+DAY_SECONDS = 86400
+
+# Grade compatibility rules. ``off`` is the default and matches the historical
+# behaviour of ``replay``: no grade check at all.
+GRADE_OFF = "off"
+GRADE_EQUALITY = "equality"
+GRADE_LEVEL = "level"
+
 
 def _seconds(value: Any) -> int | None:
     stamp, invalid = parse_production_time(value)
@@ -60,6 +74,29 @@ class LadleRecord:
     grade: str
 
 
+@dataclass(frozen=True)
+class Outage:
+    """A half-open window ``[start_at, end_at)`` in which a ladle cannot serve.
+
+    Times are integer seconds since the day anchor, like every other interval in
+    this package. Open-ended sickness is expressed as ``end_at == day_end(plan)``
+    rather than a sentinel, so occupancy and outage overlap share one comparison.
+    """
+
+    ladle_id: str
+    start_at: int
+    end_at: int
+    kind: str = UNAVAILABLE
+    note: str = ""
+
+    def overlaps(self, start_at: int, end_at: int) -> bool:
+        return self.start_at < end_at and start_at < self.end_at
+
+    def as_dict(self) -> dict[str, object]:
+        return {"ladle_id": self.ladle_id, "start_at": self.start_at,
+                "end_at": self.end_at, "kind": self.kind, "note": self.note}
+
+
 @dataclass
 class DayPlan:
     day: str
@@ -69,12 +106,49 @@ class DayPlan:
     turnaround_seconds: int = 1800
     snapshot_at: int = 0
     confirmed: dict[str, str] = field(default_factory=dict)
+    outages: tuple[Outage, ...] = ()                       # empty means all ladles usable
+    degraded: dict[str, str] = field(default_factory=dict)  # ladle_id -> downgraded condition code
+    # ladle_id -> moment the downgrade takes effect. Heats that blew earlier were
+    # served under the old condition and are never re-judged; absent means 0.
+    degraded_at: dict[str, int] = field(default_factory=dict)
+    grade_rule: str = GRADE_OFF
 
     def by_id(self) -> dict[str, HeatRecord]:
         return {heat.heat_id: heat for heat in self.heats}
 
     def ladle_ids(self) -> list[str]:
         return [ladle.ladle_id for ladle in self.ladles]
+
+    def degraded_for(self, ladle_id: str, blow_at: int | None = None) -> bool:
+        """True when a downgrade on this ladle applies to a service starting at ``blow_at``."""
+        if ladle_id not in self.degraded:
+            return False
+        return blow_at is None or blow_at >= self.degraded_at.get(ladle_id, 0)
+
+    def grade_of(self, ladle_id: str, blow_at: int | None = None) -> str | None:
+        """Condition code in force for a service starting at ``blow_at`` (None = now)."""
+        if self.degraded_for(ladle_id, blow_at):
+            return self.degraded[ladle_id]
+        for ladle in self.ladles:
+            if ladle.ladle_id == ladle_id:
+                return ladle.grade
+        return None
+
+    def day_end(self) -> int:
+        """End of the plan horizon, never earlier than the last release of the day."""
+        latest = max((heat.release_at + self.turnaround_seconds for heat in self.heats), default=0)
+        return max(DAY_SECONDS, latest)
+
+    def unavailable(self, ladle_id: str, start_at: int, end_at: int) -> bool:
+        return any(outage.ladle_id == ladle_id and outage.overlaps(start_at, end_at)
+                   for outage in self.outages)
+
+    def outages_of(self, ladle_id: str) -> list[Outage]:
+        return [outage for outage in self.outages if outage.ladle_id == ladle_id]
+
+    def usable_at(self, ladle_id: str, heat: HeatRecord) -> bool:
+        """Convenience predicate over the heat's occupation interval."""
+        return not self.unavailable(ladle_id, heat.blow_at, heat.release_at + self.turnaround_seconds)
 
     def binding_status(self, heat_id: str) -> str:
         heat = self.by_id()[heat_id]
@@ -95,6 +169,76 @@ class DayPlan:
 
     def with_heats(self, heats: Iterable[HeatRecord], *, snapshot_at: int | None = None) -> "DayPlan":
         return replace(self, heats=list(heats), snapshot_at=self.snapshot_at if snapshot_at is None else snapshot_at)
+
+
+# ---------------------------------------------------------------------------
+# Grade compatibility (assumption A1, see the P1 requirements)
+# ---------------------------------------------------------------------------
+
+
+def grade_level(code: object) -> int | None:
+    """Level of a ``<digits><letters>`` condition code such as ``23A``, else None.
+
+    Pure numeric requirement codes (``0``/``4``/``5``) sit on a different scale
+    from the ladle condition codes (``21A``..``29A``) and are treated as
+    unbounded; so are codes without a leading integer such as ``W3A``.
+    """
+    text = str(code or "").strip().upper()
+    digits = ""
+    for char in text:
+        if not char.isdigit():
+            break
+        digits += char
+    suffix = text[len(digits):]
+    if not digits or not suffix or not suffix.isalpha():
+        return None
+    value = int(digits)
+    return value or None
+
+
+def grade_allows(plan: DayPlan, ladle_id: str, required_grade: object, *,
+                 blow_at: int | None = None) -> bool:
+    """True when the ladle's condition may serve a heat requiring ``required_grade``.
+
+    ``level`` mode is the *degradation band* rule (assumption A1): only a
+    degraded ladle is constrained, and it loses exactly the heats whose
+    requirement lies in ``(new_level, old_level]``. A global ``ladle >= required``
+    rule is contradicted by the real plan (8-24 such pairs per day are served in
+    practice), so heats outside the lost band keep whatever compatibility the
+    dispatcher already relied on. A service blowing before the downgrade took
+    effect (``blow_at`` earlier than ``degraded_at``) is judged on the old code.
+    """
+    if plan.grade_rule == GRADE_OFF:
+        return True
+    required = str(required_grade or "").strip()
+    if plan.grade_rule == GRADE_EQUALITY:
+        have = str(plan.grade_of(ladle_id, blow_at) or "").strip()
+        return not required or required in {"0", "1", "4", "5"} or required == have
+    if not plan.degraded_for(ladle_id, blow_at):
+        return True
+    need = grade_level(required)
+    new = grade_level(plan.degraded[ladle_id])
+    if need is None or new is None:
+        return True
+    original = next((ladle.grade for ladle in plan.ladles if ladle.ladle_id == ladle_id), None)
+    old = grade_level(original)
+    if old is None:
+        return need <= new
+    return not (new < need <= old)
+
+
+def usability_violation(plan: DayPlan, ladle_id: str, heat: HeatRecord) -> str | None:
+    """Violation code for using ``ladle_id`` on ``heat``, or None when usable.
+
+    Single entry point for every feasibility consumer (replay, baselines, the
+    evolution executor and CP-SAT), so a new ladle-side constraint only has to be
+    added here to reach all of them.
+    """
+    if plan.unavailable(ladle_id, heat.blow_at, heat.release_at + plan.turnaround_seconds):
+        return "ladle_unavailable"
+    if not grade_allows(plan, ladle_id, heat.required_grade, blow_at=heat.blow_at):
+        return "grade_mismatch"
+    return None
 
 
 def load_day_plan(path, day: str, *, turnaround_seconds: int = 1800,
@@ -197,6 +341,68 @@ def extend_release(plan: DayPlan, heat_id: str, delta_seconds: int) -> DayPlan:
     return plan.with_heats(updated)
 
 
+# ---------------------------------------------------------------------------
+# Ladle-side disturbance injection
+# ---------------------------------------------------------------------------
+
+
+def disable_ladle(plan: DayPlan, ladle_id: str, start_at: int, end_at: int, *,
+                  kind: str = UNAVAILABLE, note: str = "") -> DayPlan:
+    """Append one half-open unusable window for a ladle."""
+    if end_at <= start_at:
+        raise ValueError("empty_outage")
+    if all(ladle.ladle_id != ladle_id for ladle in plan.ladles):
+        raise ValueError("unknown_ladle")
+    outage = Outage(ladle_id=ladle_id, start_at=int(start_at), end_at=int(end_at),
+                    kind=kind, note=note)
+    return replace(plan, outages=plan.outages + (outage,))
+
+
+def damage_ladle(plan: DayPlan, ladle_id: str, at: int, *, note: str = "") -> DayPlan:
+    """Damaged at ``at``: unusable until the end of the plan horizon.
+
+    "Repaired and back early" is expressed by shortening the outage with
+    :func:`return_ladle`, so permanent exit and temporary repair share one path.
+    """
+    return disable_ladle(plan, ladle_id, at, plan.day_end(), kind=DAMAGED, note=note)
+
+
+def return_ladle(plan: DayPlan, ladle_id: str, at: int) -> DayPlan:
+    """Shorten the earliest still-open outage of a ladle to end at ``at``."""
+    candidates = [index for index, outage in enumerate(plan.outages)
+                  if outage.ladle_id == ladle_id and outage.end_at > at]
+    if not candidates:
+        return plan
+    index = min(candidates, key=lambda i: (plan.outages[i].end_at, plan.outages[i].start_at))
+    outage = plan.outages[index]
+    remaining = plan.outages[:index] + plan.outages[index + 1:]
+    if at <= outage.start_at:
+        return replace(plan, outages=remaining)
+    shortened = replace(outage, end_at=int(at))
+    return replace(plan, outages=remaining[:index] + (shortened,) + remaining[index:])
+
+
+def degrade_ladle(plan: DayPlan, ladle_id: str, grade: str, *, at: int | None = None) -> DayPlan:
+    """Lower a ladle's condition code from ``at`` on (default: the plan snapshot).
+
+    Services that blew before ``at`` keep the old condition: a downgrade found
+    now does not retroactively invalidate heats already poured.
+    """
+    if all(ladle.ladle_id != ladle_id for ladle in plan.ladles):
+        raise ValueError("unknown_ladle")
+    degraded = dict(plan.degraded)
+    degraded[ladle_id] = str(grade).strip()
+    degraded_at = dict(plan.degraded_at)
+    degraded_at[ladle_id] = int(plan.snapshot_at if at is None else at)
+    return replace(plan, degraded=degraded, degraded_at=degraded_at)
+
+
+def set_grade_rule(plan: DayPlan, rule: str) -> DayPlan:
+    if rule not in {GRADE_OFF, GRADE_EQUALITY, GRADE_LEVEL}:
+        raise ValueError("unknown_grade_rule")
+    return replace(plan, grade_rule=rule)
+
+
 def load_json_snapshot(path) -> DayPlan:
     """Load a hand-written scenario file (used by tests and offline demos)."""
     import json
@@ -212,6 +418,10 @@ def load_json_snapshot(path) -> DayPlan:
         turnaround_seconds=payload.get("turnaround_seconds", 1800),
         snapshot_at=payload.get("snapshot_at", 0),
         confirmed=payload.get("confirmed", {}),
+        outages=tuple(Outage(**row) for row in payload.get("outages", ())),
+        degraded=dict(payload.get("degraded", {})),
+        degraded_at={k: int(v) for k, v in payload.get("degraded_at", {}).items()},
+        grade_rule=payload.get("grade_rule", GRADE_OFF),
     )
 
 

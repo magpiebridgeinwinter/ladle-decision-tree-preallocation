@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .model import DayPlan, HeatRecord
+from .model import DayPlan, HeatRecord, usability_violation
 
 HOUR = 3600.0
 
@@ -55,6 +55,8 @@ class LadleState:
         return self.busy.get(ladle_id, [])
 
     def free(self, ladle_id: str, heat: HeatRecord) -> bool:
+        if usability_violation(self.plan, ladle_id, heat):
+            return False
         start, ready = heat.blow_at, heat.release_at + self.turn
         for other_start, other_ready, other_id in self.services(ladle_id):
             if other_id == heat.heat_id:

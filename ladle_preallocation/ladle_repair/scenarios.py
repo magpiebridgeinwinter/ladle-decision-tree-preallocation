@@ -17,7 +17,10 @@ from pathlib import Path
 from .baseline import repair_greedy, repair_keep_first, repair_max_slack, score_repair
 from .cpsat_repair import repair_cpsat_min_change
 from .impact import analyze_impact, replay, slack_profile, widen_scope
-from .model import DayPlan, delay_heat, extend_release, load_day_plan
+from .model import (
+    GRADE_LEVEL, DayPlan, damage_ladle, degrade_ladle, delay_heat, disable_ladle,
+    extend_release, grade_level, load_day_plan, set_grade_rule,
+)
 
 DAYS = ("2026-03-06", "2026-03-07", "2026-03-08", "2026-03-09")
 
@@ -35,9 +38,10 @@ class Scenario:
     snapshot_at: int
     plan: DayPlan
     pool: str = "random"
+    detail: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
-        return {
+        row = {
             "scenario_id": self.scenario_id,
             "day": self.day,
             "kind": self.kind,
@@ -47,6 +51,11 @@ class Scenario:
             "heats": len(self.plan.heats),
             "ladles": len(self.plan.ladles),
         }
+        # Only ladle-side scenarios carry a detail block, so the time-disturbance
+        # output stays byte-identical to the published benchmark.
+        if self.detail:
+            row["detail"] = dict(self.detail)
+        return row
 
 
 def _eligible(plan: DayPlan, snapshot_at: int) -> list[str]:
@@ -189,20 +198,7 @@ def run_scenario(scenario: Scenario, *, window_seconds: int = 10800,
         result["methods"][name] = scored
 
     started = time.perf_counter()
-    solved = None
-    best_key = None
-    best_level = 2
-    for level in (0, 1, 2):
-        scope = widen_scope(plan, impact.scope, locked, level=level)
-        attempt = repair_cpsat_min_change(plan, scope, locked, time_limit_seconds=cpsat_limit)
-        if attempt is None:
-            continue
-        changed = sum(1 for heat_id, ladle_id in attempt["assignments"].items()
-                      if plan.baseline.get(heat_id) != ladle_id)
-        key = (changed, level)
-        if best_key is None or key < best_key:
-            best_key, solved = key, attempt
-    level = best_level if solved is None else best_key[1]
+    solved, level = _cpsat_over_levels(plan, impact.scope, locked, cpsat_limit)
     elapsed = time.perf_counter() - started
     if solved is None:
         result["methods"]["cpsat"] = {"feasible": False, "reason": "no_solution_in_budget",
@@ -214,6 +210,24 @@ def run_scenario(scenario: Scenario, *, window_seconds: int = 10800,
                        "violations": solved["violations"]})
         result["methods"]["cpsat"] = scored
     return result
+
+
+def _cpsat_over_levels(plan: DayPlan, base_scope: list[str], locked: dict[str, str],
+                       cpsat_limit: float) -> tuple[dict | None, int]:
+    """CP-SAT on the same widening ladder as the heuristics; best (changed, level) wins."""
+    solved = None
+    best_key = None
+    for level in (0, 1, 2):
+        scope = widen_scope(plan, base_scope, locked, level=level)
+        attempt = repair_cpsat_min_change(plan, scope, locked, time_limit_seconds=cpsat_limit)
+        if attempt is None:
+            continue
+        changed = sum(1 for heat_id, ladle_id in attempt["assignments"].items()
+                      if plan.baseline.get(heat_id) != ladle_id)
+        key = (changed, level)
+        if best_key is None or key < best_key:
+            best_key, solved = key, attempt
+    return solved, (2 if solved is None else best_key[1])
 
 
 def summarize(rows: list[dict]) -> dict:
@@ -267,25 +281,276 @@ def summarize(rows: list[dict]) -> dict:
     return summary
 
 
+# ---------------------------------------------------------------------------
+# Ladle-side disturbances (P1): outage, damage, condition downgrade
+# ---------------------------------------------------------------------------
+
+LADLE_KINDS = ("disable", "damage", "degrade")
+OUTAGE_OFFSETS = (3600, 10800)        # outage starts this long after the snapshot
+OUTAGE_DURATIONS = (3600, 10800)      # 1 h maintenance, 3 h relining/cleaning
+DAMAGE_OFFSETS = (7200, 18000)        # damaged 2 h / 5 h into the shift
+DEGRADE_DROPS = (1, 2, 3)             # condition levels lost
+
+
+def _hit_ladles(plan: DayPlan, start_at: int, end_at: int) -> list[str]:
+    """Ladles with at least one changeable baseline service overlapping the window.
+
+    Targeting keeps every generated scenario meaningful: a random ladle outage
+    that overlaps nothing is a no-op and says nothing about the repair rules.
+    """
+    heats = plan.by_id()
+    locked = plan.locked()
+    hit: set[str] = set()
+    for heat_id, ladle_id in plan.baseline.items():
+        if heat_id in locked or heat_id not in heats:
+            continue
+        heat = heats[heat_id]
+        if heat.blow_at < end_at and start_at < heat.release_at + plan.turnaround_seconds:
+            hit.add(ladle_id)
+    return sorted(hit)
+
+
+def _degrade_options(plan: DayPlan, drop: int) -> list[tuple[str, str, int]]:
+    """(ladle, new code, lost services) for degradations that remove a later service."""
+    heats = plan.by_id()
+    locked = plan.locked()
+    options = []
+    for ladle in plan.ladles:
+        old = grade_level(ladle.grade)
+        if old is None or old - drop < 1:
+            continue
+        suffix = ladle.grade.strip().upper()[len(str(old)):]
+        new = old - drop
+        lost = sum(1 for heat_id, ladle_id in plan.baseline.items()
+                   if ladle_id == ladle.ladle_id and heat_id not in locked and heat_id in heats
+                   and (need := grade_level(heats[heat_id].required_grade)) is not None
+                   and new < need <= old)
+        if lost:
+            options.append((ladle.ladle_id, f"{new}{suffix}", lost))
+    return sorted(options)
+
+
+def build_ladle_scenarios(seed: int = 7, *, days: tuple[str, ...] = DAYS,
+                          snapshots: tuple[int, ...] = SNAPSHOTS,
+                          kinds: tuple[str, ...] = LADLE_KINDS) -> list[Scenario]:
+    """Ladle-side scenarios on the real plan; same seed, same scenarios.
+
+    Every injection is a controlled offline disturbance, not a recorded event.
+    Degradations switch on the assumed grade rule (A1, degradation band) and
+    only for that scenario.
+    """
+    from dataclasses import replace
+
+    rng = random.Random(seed)
+    scenarios: list[Scenario] = []
+    for day in days:
+        day_plan = load_day_plan(_plan_path(), day)
+        for snapshot in snapshots:
+            plan = replace(day_plan, snapshot_at=snapshot)
+            tag = f"{day}-s{snapshot // 3600}"
+            if "disable" in kinds:
+                for offset in OUTAGE_OFFSETS:
+                    for duration in OUTAGE_DURATIONS:
+                        start = snapshot + offset
+                        options = _hit_ladles(plan, start, start + duration)
+                        if not options:
+                            continue
+                        ladle_id = rng.choice(options)
+                        scenarios.append(Scenario(
+                            scenario_id=f"{tag}-disable-{offset // 60}+{duration // 60}-{ladle_id}",
+                            day=day, kind="disable", delta_seconds=duration, snapshot_at=snapshot,
+                            plan=disable_ladle(plan, ladle_id, start, start + duration, note="受控注入"),
+                            pool="hit",
+                            detail={"ladle_id": ladle_id, "start_at": start, "end_at": start + duration}))
+            if "damage" in kinds:
+                for offset in DAMAGE_OFFSETS:
+                    at = snapshot + offset
+                    options = _hit_ladles(plan, at, plan.day_end())
+                    if not options:
+                        continue
+                    ladle_id = rng.choice(options)
+                    damaged = damage_ladle(plan, ladle_id, at, note="受控注入")
+                    scenarios.append(Scenario(
+                        scenario_id=f"{tag}-damage-{offset // 60}-{ladle_id}",
+                        day=day, kind="damage", delta_seconds=damaged.day_end() - at,
+                        snapshot_at=snapshot, plan=damaged, pool="hit",
+                        detail={"ladle_id": ladle_id, "start_at": at, "end_at": damaged.day_end()}))
+            if "degrade" in kinds:
+                for drop in DEGRADE_DROPS:
+                    options = _degrade_options(plan, drop)
+                    if not options:
+                        continue
+                    ladle_id, new_grade, lost = rng.choice(options)
+                    old_grade = plan.grade_of(ladle_id)
+                    degraded = set_grade_rule(degrade_ladle(plan, ladle_id, new_grade), GRADE_LEVEL)
+                    scenarios.append(Scenario(
+                        scenario_id=f"{tag}-degrade-{drop}-{ladle_id}",
+                        day=day, kind="degrade", delta_seconds=0, snapshot_at=snapshot,
+                        plan=degraded, pool="hit",
+                        detail={"ladle_id": ladle_id, "from_grade": old_grade, "to_grade": new_grade,
+                                "at": snapshot, "lost_services": lost,
+                                "grade_rule": "A1-degradation-band"}))
+    return scenarios
+
+
+def _undisturbed(plan: DayPlan) -> DayPlan:
+    from dataclasses import replace
+
+    return replace(plan, outages=(), degraded={}, degraded_at={})
+
+
+def _residual(plan: DayPlan, assignments: dict[str, str], locked: dict[str, str],
+              pre: frozenset[tuple[str, str]]) -> list:
+    """Violations a repair is responsible for: not on a locked heat, not pre-existing."""
+    return [v for v in replay(plan, assignments)
+            if v.heat_id not in locked and (v.heat_id, v.code) not in pre]
+
+
+def run_ladle_scenario(scenario: Scenario, *, window_seconds: int = 10800,
+                       cpsat_limit: float = 5.0) -> dict:
+    """Same ladder and the same four methods as :func:`run_scenario`.
+
+    Two differences in scoring, both to keep the comparison honest:
+    violations on executed/confirmed heats are reported as ``infeasible_facts``
+    and never charged to a method, and violations already present before the
+    disturbance are excluded.
+    """
+    plan = scenario.plan
+    before = _undisturbed(plan)
+    pre = frozenset((v.heat_id, v.code) for v in replay(before, before.baseline))
+    started = time.perf_counter()
+    impact = analyze_impact(plan, window_seconds=window_seconds, baseline_violations=pre)
+    impact_seconds = time.perf_counter() - started
+    locked = plan.locked()
+    baseline_before = dict(plan.baseline)
+
+    result: dict = {
+        **scenario.as_dict(),
+        "disturbance": [o.as_dict() for o in plan.outages],
+        "degraded": {ladle_id: {"grade": grade, "at": plan.degraded_at.get(ladle_id, 0)}
+                     for ladle_id, grade in plan.degraded.items()},
+        "grade_rule": plan.grade_rule,
+        "impact": impact.as_dict(),
+        "impact_seconds": round(impact_seconds, 5),
+        "pre_existing_violations": len(pre),
+        "needs_review": bool(impact.infeasible_facts),
+        "methods": {},
+    }
+    if not impact.scope:
+        result["note"] = "仅既成事实冲突，需人工复核" if impact.infeasible_facts else "无受影响炉次"
+        return result
+
+    def scored_entry(assignments: dict[str, str]) -> dict:
+        entry = score_repair(plan, baseline_before, assignments)
+        residual = _residual(plan, assignments, locked, pre)
+        entry.update({"feasible": not residual, "violations": [v.as_dict() for v in residual],
+                      "slack": slack_profile(plan, assignments)})
+        return entry
+
+    for name, repair in METHODS.items():
+        assignments, level, elapsed = _best_over_levels(repair, plan, impact.scope, locked)
+        if assignments is None:
+            result["methods"][name] = {"feasible": False, "reason": "no_feasible_candidate",
+                                       "seconds": round(elapsed, 5), "scope_level": level}
+            continue
+        entry = scored_entry(assignments)
+        entry.update({"seconds": round(elapsed, 5), "scope_level": level})
+        result["methods"][name] = entry
+
+    started = time.perf_counter()
+    solved, level = _cpsat_over_levels(plan, impact.scope, locked, cpsat_limit)
+    elapsed = time.perf_counter() - started
+    if solved is None:
+        result["methods"]["cpsat"] = {"feasible": False, "reason": "no_solution_in_budget",
+                                      "seconds": round(elapsed, 5), "scope_level": 2}
+    else:
+        entry = scored_entry(solved["assignments"])
+        entry.update({"seconds": round(solved["elapsed_seconds"], 5), "status": solved["status"],
+                      "scope_level": level})
+        result["methods"]["cpsat"] = entry
+    return result
+
+
+TIMING_KEYS = ("mean_seconds", "max_seconds")
+
+
+def summarize_ladle(rows: list[dict]) -> tuple[dict, dict]:
+    """(deterministic summary, timing). Timing is split out so two runs of the
+    same seed produce a byte-identical summary file."""
+    names = list(METHODS) + ["cpsat"]
+    summary = summarize(rows)
+    timing = {name: {key: summary["methods"][name].pop(key) for key in TIMING_KEYS}
+              for name in names}
+    assisted = [row for row in rows if row.get("methods")]
+    unrepairable = [row["scenario_id"] for row in assisted
+                    if not any(row["methods"].get(n, {}).get("feasible") for n in names)]
+    summary["needs_review"] = sum(1 for row in rows if row.get("needs_review"))
+    summary["unrepairable"] = unrepairable
+    summary["unrepairable_rate"] = round(len(unrepairable) / len(assisted), 3) if assisted else None
+    by_kind: dict = {}
+    for kind in LADLE_KINDS:
+        subset = [row for row in rows if row["kind"] == kind]
+        if not subset:
+            continue
+        helped = [row for row in subset if row.get("methods")]
+        block: dict = {"scenarios": len(subset), "with_impact": len(helped),
+                       "needs_review": sum(1 for row in subset if row.get("needs_review")),
+                       "mean_direct": round(statistics.fmean(len(r["impact"]["direct"]) for r in subset), 2),
+                       "methods": {}}
+        for name in names:
+            entries = [row["methods"][name] for row in helped if name in row["methods"]]
+            ok = [e for e in entries if e.get("feasible")]
+            block["methods"][name] = {
+                "feasible_rate": round(len(ok) / len(entries), 3) if entries else None,
+                "mean_changed_feasible": round(statistics.fmean(e["changed_count"] for e in ok), 2) if ok else None,
+                "max_changed": max((e["changed_count"] for e in ok), default=None),
+            }
+        by_kind[kind] = block
+    summary["by_kind"] = by_kind
+
+    summary["assumptions"] = {
+        "controlled_injection": "所有钢包侧扰动均为离线受控注入，非真实生产事件",
+        "degrade": "A1 降级区间规则：仅约束被降级钢包，失去要求等级落在 (新等级, 原等级] 的炉次",
+    }
+    return summary, timing
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(description="推迟扰动的钢包局部重配基准")
+    parser = argparse.ArgumentParser(description="推迟扰动与钢包侧扰动的钢包局部重配基准")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--per-day", type=int, default=6)
     parser.add_argument("--cpsat-limit", type=float, default=5.0)
     parser.add_argument("--pool", default="both", choices=("both", "random", "tight"))
+    parser.add_argument("--disturbance", default="time", choices=("time", "ladle"),
+                        help="time=推迟/出钢延长（原基准，默认）；ladle=钢包不可用/损坏/降级")
     parser.add_argument("--out", default="outputs/ladle_repair_benchmark")
     args = parser.parse_args(argv)
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    def dump(name: str, payload) -> None:
+        (out / name).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if args.disturbance == "ladle":
+        scenarios = build_ladle_scenarios(seed=args.seed)
+        rows = [run_ladle_scenario(scenario, cpsat_limit=args.cpsat_limit) for scenario in scenarios]
+        summary, timing = summarize_ladle(rows)
+        dump("ladle_scenarios.json", [s.as_dict() for s in scenarios])
+        dump("ladle_results.json", rows)
+        dump("ladle_summary.json", summary)
+        dump("ladle_timing.json", timing)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
 
     scenarios = build_scenarios(seed=args.seed, per_day=args.per_day, pool=args.pool)
     rows = [run_scenario(scenario, cpsat_limit=args.cpsat_limit) for scenario in scenarios]
     summary = summarize(rows)
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "scenarios.json").write_text(json.dumps([s.as_dict() for s in scenarios], ensure_ascii=False, indent=2), encoding="utf-8")
-    (out / "results.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
-    (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    dump("scenarios.json", [s.as_dict() for s in scenarios])
+    dump("results.json", rows)
+    dump("summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

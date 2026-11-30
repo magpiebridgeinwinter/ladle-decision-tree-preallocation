@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 
 from .impact import apply_assignments, replay
-from .model import DayPlan
+from .model import DayPlan, usability_violation
 
 
 def repair_cpsat_min_change(plan: DayPlan, scope: list[str], locked: dict[str, str], *,
@@ -34,6 +34,11 @@ def repair_cpsat_min_change(plan: DayPlan, scope: list[str], locked: dict[str, s
         for ladle_id in ladles:
             x[(heat_id, ladle_id)] = model.new_bool_var(f"x_{heat_id}_{ladle_id}")
         model.add(sum(x[(heat_id, l)] for l in ladles) == 1)
+        # Ladle-side state: an unusable ladle is fixed to zero for this heat, one
+        # constraint per pair so an infeasible model is traceable.
+        for ladle_id in ladles:
+            if usability_violation(plan, ladle_id, heat):
+                model.add(x[(heat_id, ladle_id)] == 0)
 
     # Fixed services (locked + out-of-scope) are intervals the new assignments
     # must avoid, per ladle.
